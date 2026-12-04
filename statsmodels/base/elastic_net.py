@@ -132,7 +132,8 @@ def _coord_descent(model, alpha, L1_wt, start_params, maxiter, cnvrg_tol,
         if model_offset is None:
             model_offset = np.log(init_args.pop("exposure"))
         else:
-            model_offset += np.log(init_args.pop("exposure"))
+            # not in place, model_offset is the model's offset array
+            model_offset = model_offset + np.log(init_args.pop("exposure"))
 
     fgh_list = [
         _gen_npfuncs(k, L1_wt, alpha, loglike_kwds, score_kwds, hess_kwds)
@@ -415,7 +416,9 @@ def fit_elasticnet(model, method="coord_descent", maxiter=100,
     # post-estimation results.
     ii = np.flatnonzero(params)
     cov = np.zeros((k_exog, k_exog))
-    init_args = {k: getattr(model, k, None) for k in model._init_keys}
+    # Use _get_init_kwds, not the model attributes, since some models
+    # store transformed values (e.g. GLM stores log(exposure)).
+    init_args = model._get_init_kwds()
     if len(ii) > 0:
         model1 = model.__class__(
             model.endog, model.exog[:, ii], **init_args)

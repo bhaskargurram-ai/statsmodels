@@ -3551,6 +3551,45 @@ class TestRegularized:
 
         assert_allclose(result_a.params, result_b.params)
 
+    @pytest.mark.parametrize("method", ["elastic_net", "l1_slsqp"])
+    @pytest.mark.parametrize(
+        "keys",
+        [
+            ["exposure"],
+            ["offset"],
+            ["exposure", "offset"],
+            ["freq_weights"],
+            ["var_weights"],
+        ],
+    )
+    def test_regularized_refit_init_kwds(self, keys, method):
+        # refit=True must refit the selected variables with the same
+        # exposure, offset and weights.  GLM stores log(exposure), which
+        # was logged a second time in the refit, and with both exposure
+        # and offset, log(exposure) was added to the offset in place.
+        endog, exog = self._load_enet_data("poisson")
+        n = len(endog)
+        rs = np.random.RandomState(9832)
+        kwds = {
+            "exposure": rs.uniform(1, 5, size=n),
+            "offset": rs.normal(scale=0.3, size=n),
+            "freq_weights": rs.randint(1, 4, size=n).astype(np.float64),
+            "var_weights": rs.uniform(0.5, 2, size=n),
+        }
+        kwds = {k: kwds[k] for k in keys}
+        kwds_model = {k: v.copy() for k, v in kwds.items()}
+
+        model = GLM(endog, exog, family=sm.families.Poisson(), **kwds_model)
+        result = model.fit_regularized(method=method, alpha=0.2, refit=True)
+        ii = np.flatnonzero(result.params)
+        assert 0 < len(ii) < exog.shape[1]
+
+        expected = GLM(endog, exog[:, ii], family=sm.families.Poisson(), **kwds).fit()
+        assert_allclose(result.params[ii], expected.params, rtol=1e-8)
+        assert_allclose(result.bse[ii], expected.bse, rtol=1e-8)
+        for k in keys:
+            assert_equal(kwds_model[k], kwds[k])
+
 
 class TestConvergence:
     @classmethod

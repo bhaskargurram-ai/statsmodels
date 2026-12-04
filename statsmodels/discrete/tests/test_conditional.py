@@ -422,6 +422,37 @@ def test_lasso_poisson():
     assert_allclose(result2.params, result3.params)
 
 
+@pytest.mark.parametrize("model_class", [ConditionalLogit, ConditionalPoisson])
+def test_fit_regularized_refit(model_class):
+    # refit=True refits the unpenalized model on the selected variables.
+    rs = np.random.RandomState(1234)
+
+    n = 200
+    groups = np.kron(np.arange(20), np.ones(n // 20))
+    group_effects = np.kron(rs.normal(size=20), np.ones(n // 20))
+    x = rs.normal(size=(n, 4))
+    lin_pred = x[:, 2] + group_effects
+
+    if model_class is ConditionalLogit:
+        y = (rs.uniform(size=n) < 1 / (1 + np.exp(-lin_pred))).astype(int)
+        kwds = {}
+    else:
+        offset = rs.normal(scale=0.3, size=n)
+        y = rs.poisson(np.exp(lin_pred + offset))
+        kwds = {"offset": offset}
+
+    model = model_class(y, x, groups=groups, **kwds)
+    result = model.fit_regularized(L1_wt=1, alpha=0.02, refit=True)
+    ii = np.flatnonzero(result.params)
+    assert 0 < len(ii) < x.shape[1]
+
+    expected = model_class(y, x[:, ii], groups=groups, **kwds).fit()
+    assert_allclose(result.params[ii], expected.params, rtol=1e-8)
+    assert_allclose(result.bse[ii], expected.bse, rtol=1e-8)
+    assert result.nobs == expected.nobs
+    assert isinstance(result.summary(), Summary)
+
+
 def test_fit_regularized_invalid_method():
     rs = np.random.RandomState(3423948)
     n = 200
