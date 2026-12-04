@@ -1006,3 +1006,87 @@ def test_weights_zero_for_events(ties):
     w = np.where(g0 & (d["status"] == 1), 0.0, d["w"])
     mod = check_dropped(w)
     assert mod.surv.nstrat == mod.surv.nstrat_orig - 1
+
+
+def _ties_data():
+    # 79 failures at 8 distinct times, so the Breslow and Efron estimates
+    # differ clearly
+    rng = np.random.default_rng(8271)
+    n = 120
+    x = rng.normal(size=(n, 3)).round(3)
+    lp = 0.6 * x[:, 0] - 0.6 * x[:, 1]
+    time = np.ceil(4 * rng.exponential(np.exp(-lp)))
+    cens = rng.integers(2, 12, size=n).astype(float)
+    status = (time <= cens).astype(float)
+    time = np.minimum(time, cens)
+    return time, status, x
+
+
+# R 4.3.3, survival 3.5.8, with the data of _ties_data written to d.csv:
+#
+# library(survival)
+# d <- read.csv("d.csv")  # columns t, s, x1, x2, x3
+# for (ties in c("breslow", "efron")) {
+#   f0 <- coxph(Surv(t, s) ~ x1 + x2 + x3, data = d, ties = ties,
+#               control = coxph.control(eps = 1e-11, iter.max = 100))
+#   f <- coxph(Surv(t, s) ~ ridge(x1, x2, x3, theta = nrow(d) * 0.05,
+#                                 scale = FALSE),
+#              data = d, ties = ties,
+#              control = coxph.control(eps = 1e-11, iter.max = 100))
+#   cat(ties, sprintf("%.12f", coef(f0)), sprintf("%.12f", coef(f)), "\n")
+# }
+#
+# The ridge penalty theta / 2 * sum(coef**2) of coxph is the L2 penalty of
+# fit_regularized with alpha = theta / nobs.
+ties_r_results = {
+    "breslow": {
+        "coef": [0.652034870792, -0.284471403919, 0.013477060503],
+        "ridge": [0.602549804677, -0.261136629122, 0.000715009282],
+    },
+    "efron": {
+        "coef": [0.793531603309, -0.349060462705, 0.006597487516],
+        "ridge": [0.729143452238, -0.318393445287, -0.007902197917],
+    },
+}
+
+
+@pytest.mark.parametrize("ties", ["breslow", "efron"])
+def test_fit_regularized_ties_r(ties):
+    # fit_regularized used the Breslow method for ties with ties="efron"
+    time, status, exog = _ties_data()
+    mod = PHReg(time, exog, status=status, ties=ties)
+    ref = ties_r_results[ties]
+
+    res = mod.fit_regularized(alpha=0.05, L1_wt=0)
+    assert_allclose(res.params, ref["ridge"], rtol=1e-8)
+
+    # Without a penalty, the estimates of fit
+    params = mod.fit(disp=0).params
+    assert_allclose(params, ref["coef"], rtol=1e-8)
+    res = mod.fit_regularized(alpha=0.0)
+    assert_allclose(res.params, params, rtol=1e-8)
+
+
+@pytest.mark.parametrize("ties", ["breslow", "efron"])
+def test_fit_regularized_ties_refit(ties):
+    # With strata, offset, entry times and weights, and refit
+    mod = _weights_model(weights_results.results[f"{ties}_strata_offset_entry"])
+    res = mod.fit(disp=0)
+    assert_allclose(mod.fit_regularized(alpha=0.0).params, res.params, rtol=1e-8)
+    res_refit = mod.fit_regularized(alpha=0.0, refit=True)
+    assert_allclose(res_refit.params, res.params, rtol=1e-8)
+    assert_allclose(res_refit.bse, res.bse, rtol=1e-6)
+
+
+def test_fit_regularized_efron_l1():
+    # The lasso estimate solves the optimality conditions of the Efron
+    # log-likelihood: score / nobs = alpha * sign(params) for the nonzero
+    # params, and abs(score / nobs) <= alpha for the params that are zero.
+    time, status, exog = _ties_data()
+    mod = PHReg(time, exog, status=status, ties="efron")
+    alpha = 0.05
+    params = mod.fit_regularized(alpha=alpha, L1_wt=1).params
+    assert_equal(params == 0, [False, False, True])
+    score = mod.score(params) / len(time)
+    assert_allclose(score[:2], alpha * np.sign(params[:2]), rtol=1e-6)
+    assert np.abs(score[2]) < alpha

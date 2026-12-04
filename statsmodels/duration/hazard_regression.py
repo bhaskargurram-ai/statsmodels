@@ -521,6 +521,9 @@ class PHReg(model.LikelihoodModel):
         ties = string_like(ties, "ties", options=("efron", "breslow"))
 
         self.ties = ties
+        # Models that are rebuilt from _get_init_kwds, for example in
+        # fit_regularized, need to use the same method for ties
+        self._init_keys.append("ties")
 
     @classmethod
     def from_formula(
