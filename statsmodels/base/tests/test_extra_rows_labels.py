@@ -593,6 +593,69 @@ def test_prediction_weights_new_exog(data, option, formula):
         assert_allclose(_quiet(se_obs, pd.Series([4.0], index=["z"])), expected)
 
 
+@pytest.mark.parametrize("formula", [False, True])
+@pytest.mark.parametrize("option", [False, True])
+def test_mnlogit_prediction_agg_weights(data, option, formula):
+    # agg_weights are matched to the rows of the exog of the prediction, and
+    # to the rows of the model without exog
+    endog = data["count"].clip(upper=2)
+    if formula:
+        df = data["exog"].assign(y=endog)
+        res = smf.mnlogit("y ~ x1 + x2", df).fit(disp=0)
+        new = df.iloc[:4]
+    else:
+        res = sm.MNLogit(endog, data["exog"]).fit(disp=0)
+        new = data["exog"].iloc[:4]
+    new_weights = pd.Series([1.0, 4.0, 16.0, 2.0], index=new.index)
+
+    def average(weights, exog):
+        pred = res.get_prediction(exog, average=True, agg_weights=weights)
+        return np.concatenate([pred.predicted, pred.se])
+
+    def se_rows(weights, exog):
+        return res.get_prediction(exog, agg_weights=weights).se
+
+    cases = [
+        (new, new_weights, new_weights.iloc[::-1]),
+        (None, data["weights"], data["weights"].iloc[data["perm"]]),
+    ]
+    for exog, weights, perm in cases:
+        by_position = _quiet(average, perm.to_numpy(), exog)
+        matched = _quiet(average, weights.to_numpy(), exog)
+        assert not np.allclose(by_position, matched)
+        other = weights.set_axis([f"z{i}" for i in range(len(weights))])
+        with option_context("future.match_labels", option):
+            for same in (weights, weights.reset_index(drop=True)):
+                assert_allclose(_quiet(average, same, exog), matched, rtol=1e-10)
+            if option:
+                assert_allclose(_quiet(average, perm, exog), matched, rtol=1e-10)
+                with pytest.raises(ValueError, match="different labels"):
+                    average(other, exog)
+            else:
+                with pytest.warns(LabelMatchingWarning, match="get_prediction") as rec:
+                    result = average(perm, exog)
+                assert len(rec) == 1
+                assert "agg_weights.index has the labels of the rows of exog" in str(
+                    rec[0].message
+                )
+                assert rec[0].filename == __file__
+                assert_allclose(result, by_position, rtol=1e-10)
+                with pytest.warns(LabelMatchingWarning, match="will raise"):
+                    result = average(other, exog)
+                assert_allclose(result, matched, rtol=1e-10)
+            # exog with a default index or without labels pairs the weights
+            # by position
+            if exog is not None:
+                result = _quiet(average, perm, exog.reset_index(drop=True))
+                assert_allclose(result, by_position, rtol=1e-10)
+            if exog is not None and not formula:
+                result = _quiet(average, perm, exog.to_numpy())
+                assert_allclose(result, by_position, rtol=1e-10)
+            # the weights are not used without average
+            expected = res.get_prediction(exog).se
+            assert_allclose(_quiet(se_rows, perm, exog), expected, rtol=1e-12)
+
+
 ROW_CASES = {
     "OLS.get_prediction-weights": (
         lambda d: d["weights"],

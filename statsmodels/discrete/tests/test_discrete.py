@@ -7118,7 +7118,8 @@ def test_mnlogit_get_prediction_reference():
     # sqrt(diag(Javg %*% vcov(fit) %*% t(Javg)))
     # 0.0571008896123 0.0518081842433 0.0517466937654
     # The standard errors of marginaleffects differ from these by less than
-    # 3e-8. With a constant the averages are the shares of the categories.
+    # 3e-8 in absolute terms, 4e-7 relative. With a constant the averages are
+    # the shares of the categories.
     avg = np.array([17, 20, 23]) / 60
     se_avg = np.array([0.0571008896123, 0.0518081842433, 0.0517466937654])
     crit = stats.norm.ppf(0.975)
@@ -7259,6 +7260,43 @@ def test_mnlogit_get_prediction_labels():
     del res.model._endog_categories
     frame = res.get_prediction(exog[:2], transform=False).summary_frame()
     assert_index_equal(frame.index, pd.MultiIndex.from_product([range(2), range(3)]))
+
+
+@pytest.mark.parametrize(
+    "dtype", [bool, np.int8, np.uint8, np.intp, np.float32, np.float64]
+)
+@pytest.mark.parametrize("average", [False, True])
+def test_mnlogit_get_prediction_exog_dtype(dtype, average):
+    # exog and agg_weights in other dtypes give the float64 result
+    endog, exog = _mnlogit_array_data()
+    res = MNLogit(endog, exog).fit(disp=0)
+    rows = np.array([[1.0, 0, 1], [1, 1, 0], [1, 1, 1], [1, 0, 0]])
+    weights = np.array([1.0, 0, 1, 1])
+    expected = res.get_prediction(rows, average=average, agg_weights=weights)
+    pred = res.get_prediction(
+        rows.astype(dtype), average=average, agg_weights=weights.astype(dtype)
+    )
+    assert pred.predicted.dtype == np.float64
+    assert pred.se.dtype == np.float64
+    assert_allclose(pred.predicted, expected.predicted, rtol=1e-12)
+    assert_allclose(pred.se, expected.se, rtol=1e-12)
+    assert_allclose(pred.conf_int(), expected.conf_int(), rtol=1e-12)
+
+
+def test_mnlogit_get_prediction_missing(nullable_dtype):
+    # a row of exog with a missing value, NaN or pd.NA, has nan predictions
+    endog, exog = _mnlogit_array_data()
+    res = MNLogit(endog, exog).fit(disp=0)
+    rows = pd.DataFrame([[1.0, 0, 1], [1, np.nan, 0], [1, 1, 1]])
+    expected = res.get_prediction(rows)
+    assert np.isnan(expected.predicted[1]).all()
+    assert np.isnan(expected.se[1]).all()
+    assert np.isfinite(expected.se[[0, 2]]).all()
+    assert_allclose(expected.se[[0, 2]], res.get_prediction(rows.iloc[[0, 2]]).se)
+    pred = res.get_prediction(rows.astype(nullable_dtype))
+    assert_allclose(pred.predicted, expected.predicted, rtol=1e-12)
+    assert_allclose(pred.se, expected.se, rtol=1e-12)
+    assert np.isnan(res.get_prediction(rows, average=True).se).all()
 
 
 @pytest.mark.parametrize("model_class", [Logit, Probit])

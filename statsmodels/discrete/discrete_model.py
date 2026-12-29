@@ -7348,7 +7348,12 @@ class MultinomialResults(DiscreteResults):
             the categories for each row of exog.
         agg_weights : array_like, optional
             Aggregation weights with one weight for each row of exog, only
-            used if average is True. The weights are not normalized.
+            used if average is True. The weights are not normalized. A
+            Series is paired with the rows of exog by position, with a
+            ``LabelMatchingWarning`` where matching by label would change
+            the result. After statsmodels 0.18 is released, it is matched by
+            label, as now with the option ``future.match_labels``, see
+            :ref:`labelled_inputs`.
 
         Returns
         -------
@@ -7380,9 +7385,13 @@ class MultinomialResults(DiscreteResults):
         and average is False, with ``df_resid_inference`` degrees of freedom
         if the results have it and ``df_resid`` otherwise. They use the
         normal distribution if ``use_t`` is False or average is True.
+
+        A row of exog with a missing value has nan as probabilities and
+        standard errors, and so have the averages over rows that include it.
         """
         string_like(which, "which", options=("mean",), lower=False)
         average = bool_like(average, "average")
+        exog_given = exog
         exog, row_labels = pred._get_exog_predict(
             self, exog=exog, transform=transform, row_labels=row_labels
         )
@@ -7395,6 +7404,14 @@ class MultinomialResults(DiscreteResults):
         categories = getattr(model, "_endog_categories", None)
         if average:
             if agg_weights is not None:
+                from statsmodels.base.data import _match_extra_rows
+
+                agg_weights = _match_extra_rows(
+                    f"{type(self).__name__}.get_prediction",
+                    base._predict_row_labels(model, exog_given),
+                    {"agg_weights": agg_weights},
+                    reference_name="the rows of exog",
+                )["agg_weights"]
                 agg_weights = array_like(
                     agg_weights, "agg_weights", shape=(exog.shape[0],)
                 )
