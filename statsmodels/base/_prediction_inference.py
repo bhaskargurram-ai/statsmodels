@@ -459,45 +459,6 @@ class PredictionResultsMultinomial(PredictionResultsBase):
             lower, upper = special.expit(logit - width), special.expit(logit + width)
         return np.stack((lower, upper), axis=-1)
 
-    def summary_frame(self, alpha=0.05):
-        """
-        Summary frame with one row for each predicted probability.
-
-        Parameters
-        ----------
-        alpha : float, optional
-            The significance level for the confidence interval. The default
-            `alpha` = 0.05 returns a 95% confidence interval.
-
-        Returns
-        -------
-        DataFrame
-            A DataFrame with columns 'predicted', 'se', 'ci_lower', 'ci_upper'.
-            For predictions of shape (n, k) it has n * k rows and a
-            MultiIndex with the row and the category. The limits are those
-            of ``conf_int`` with the default ``method``.
-        """
-        ci = self.conf_int(alpha=alpha)
-        to_include = {}
-        to_include["predicted"] = np.ravel(self.predicted)
-        to_include["se"] = np.ravel(self.se)
-        to_include["ci_lower"] = np.ravel(ci[..., 0])
-        to_include["ci_upper"] = np.ravel(ci[..., 1])
-
-        self.table = to_include
-        index = self.row_labels
-        if np.ndim(self.predicted) == 2:
-            nobs, k_categories = self.predicted.shape
-            categories = self.column_labels
-            index = pd.MultiIndex.from_product(
-                (
-                    range(nobs) if index is None else index,
-                    range(k_categories) if categories is None else categories,
-                )
-            )
-        res = pd.DataFrame(to_include, index=index, columns=to_include.keys())
-        return res
-
 
 class PredictionResultsMean(PredictionResultsBase):
     """Prediction results for GLM
