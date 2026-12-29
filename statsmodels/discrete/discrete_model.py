@@ -7388,6 +7388,10 @@ class MultinomialResults(DiscreteResults):
 
         A row of exog with a missing value has nan as probabilities and
         standard errors, and so have the averages over rows that include it.
+        This is for exog that does not go through a formula. In a model
+        created from a formula, with transform True, the rows of new data
+        with a missing value are dropped, as in the ``get_prediction`` of the
+        other models, so they are in neither the results nor the averages.
         """
         string_like(which, "which", options=("mean",), lower=False)
         average = bool_like(average, "average")

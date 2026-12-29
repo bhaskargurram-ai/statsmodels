@@ -7299,6 +7299,33 @@ def test_mnlogit_get_prediction_missing(nullable_dtype):
     assert np.isnan(res.get_prediction(rows, average=True).se).all()
 
 
+def test_mnlogit_get_prediction_missing_formula():
+    # with a formula the rows of new data with a missing value are dropped,
+    # as in the get_prediction of the other models
+    endog, exog, _ = _mnlogit_multinom_data()
+    data = pd.DataFrame(
+        {"y": endog, "x1": exog[:, 1], "x2": exog[:, 2]},
+        index=[f"obs{i}" for i in range(len(endog))],
+    )
+    res = smf.mnlogit("y ~ x1 + x2", data).fit(disp=0)
+    new = data.iloc[:4].copy()
+    new.iloc[1, 1] = np.nan
+    complete = new.iloc[[0, 2, 3]]
+
+    pred = res.get_prediction(new)
+    expected = res.get_prediction(complete)
+    assert pred.predicted.shape == (3, 3)
+    assert_index_equal(pred.row_labels, complete.index)
+    assert_allclose(pred.predicted, expected.predicted, rtol=1e-12)
+    assert_allclose(pred.se, expected.se, rtol=1e-12)
+
+    pred = res.get_prediction(new, average=True)
+    expected = res.get_prediction(complete, average=True)
+    assert np.isfinite(pred.se).all()
+    assert_allclose(pred.predicted, expected.predicted, rtol=1e-12)
+    assert_allclose(pred.se, expected.se, rtol=1e-12)
+
+
 @pytest.mark.parametrize("model_class", [Logit, Probit])
 def test_binary_derivatives_for_margins(model_class):
     # The derivatives of the predicted probability that the marginal effects use,
