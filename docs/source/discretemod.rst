@@ -212,6 +212,19 @@ The specific result classes are:
 
    OrderedResults
 
+The ``get_prediction`` method of the results of ``MNLogit``,
+:meth:`MultinomialResults.get_prediction
+<statsmodels.discrete.discrete_model.MultinomialResults.get_prediction>`,
+returns an instance of the following class, with the standard errors and the
+confidence intervals of the predicted probabilities of the categories:
+
+.. currentmodule:: statsmodels.base._prediction_inference
+
+.. autosummary::
+   :toctree: generated/
+
+   PredictionResultsMultinomial
+
 The ``get_diagnostic`` method of the results of a count model, for example
 :meth:`PoissonResults.get_diagnostic
 <statsmodels.discrete.discrete_model.PoissonResults.get_diagnostic>`,

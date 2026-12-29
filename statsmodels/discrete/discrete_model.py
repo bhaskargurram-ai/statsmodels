@@ -7308,9 +7308,111 @@ class MultinomialResults(DiscreteResults):
             pred.columns = categories
         return pred
 
-    def get_prediction(self):
-        """Not implemented for Multinomial"""
-        raise NotImplementedError
+    def get_prediction(
+        self,
+        exog=None,
+        transform=True,
+        which="mean",
+        row_labels=None,
+        average=False,
+        agg_weights=None,
+    ):
+        """
+        Compute prediction results for the probabilities of the categories.
+
+        .. versionadded:: 0.16.0
+
+        Parameters
+        ----------
+        exog : array_like, optional
+            The values for which you want to predict. If None, then the
+            exog of the model is used.
+        transform : bool, optional
+            If the model was fit via a formula, do you want to pass
+            exog through the formula. Default is True. E.g., if you fit
+            a model y ~ log(x1) + log(x2), and transform is True, then
+            you can pass a data structure that contains x1 and x2 in
+            their original form. Otherwise, you'd need to log the data
+            first.
+        which : {"mean"}, optional
+            The statistic that is predicted. Only "mean", the probabilities
+            of the categories, is available.
+        row_labels : sequence, optional
+            If row_labels are provided, then they will replace the generated
+            labels. They are not used if average is True.
+        average : bool, optional
+            If average is True, then the probabilities are computed for the
+            rows of exog and then averaged over the rows, so that there is
+            one prediction for each category.
+            If average is False, then the results are the probabilities of
+            the categories for each row of exog.
+        agg_weights : array_like, optional
+            Aggregation weights with one weight for each row of exog, only
+            used if average is True. The weights are not normalized.
+
+        Returns
+        -------
+        PredictionResultsMultinomial
+            The prediction results instance contains the predicted
+            probabilities in ``predicted`` and their standard errors in
+            ``se``, with one row for each row of exog and one column for
+            each category in the order of the columns of ``predict``. With
+            ``average=True`` they have one value for each category. It
+            calculates confidence intervals with ``conf_int`` and a summary
+            dataframe with ``summary_frame`` on demand.
+
+        Notes
+        -----
+        The standard errors are computed by the delta method from
+        ``cov_params``, so that they use the ``cov_type`` of the fit. The
+        probabilities of a row sum to one, and their estimates are
+        correlated.
+
+        ``conf_int`` has the shape (n, J, 2) for n rows and J categories, and
+        ``summary_frame`` has one row for each row of exog and category. The
+        default confidence intervals, ``conf_int(method="delta")``, are the
+        probability plus and minus a multiple of its standard error and can
+        reach below zero or above one. ``conf_int(method="logit")`` computes
+        the interval for the logit ``log(p / (1 - p))`` of each probability
+        and transforms it, so that the limits are between zero and one.
+
+        The confidence intervals use the t distribution if ``use_t`` is True
+        and average is False, with ``df_resid_inference`` degrees of freedom
+        if the results have it and ``df_resid`` otherwise. They use the
+        normal distribution if ``use_t`` is False or average is True.
+        """
+        string_like(which, "which", options=("mean",), lower=False)
+        average = bool_like(average, "average")
+        exog, row_labels = pred._get_exog_predict(
+            self, exog=exog, transform=transform, row_labels=row_labels
+        )
+        model = self.model
+        params = np.asarray(self.params)
+        predicted = model.predict(params, exog)
+        # derivative with respect to the parameters ordered by equation, as
+        # in cov_params, with shape (nobs, J, (J - 1) * K)
+        jac = model._derivative_predict(params, exog)
+        categories = getattr(model, "_endog_categories", None)
+        if average:
+            if agg_weights is not None:
+                agg_weights = array_like(
+                    agg_weights, "agg_weights", shape=(exog.shape[0],)
+                )
+                predicted = agg_weights[:, None] * predicted
+                jac = agg_weights[:, None, None] * jac
+            predicted, jac = predicted.mean(0), jac.mean(0)
+            # the rows of the results are the categories
+            row_labels, categories = categories, None
+        var_pred = (jac @ np.asarray(self.cov_params()) * jac).sum(-1)
+
+        return pred.PredictionResultsMultinomial(
+            predicted,
+            var_pred,
+            df=getattr(self, "df_resid_inference", self.df_resid),
+            dist="t" if self.use_t and not average else "norm",
+            row_labels=row_labels,
+            column_labels=categories,
+        )
 
     def margeff(self):
         raise NotImplementedError("Use get_margeff instead")

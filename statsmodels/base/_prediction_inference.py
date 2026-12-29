@@ -8,7 +8,7 @@ License: BSD-3
 
 import numpy as np
 import pandas as pd
-from scipy import stats
+from scipy import special, stats
 
 from statsmodels.base.model import _exog_is_one_column, _exog_row_labels
 from statsmodels.tools._validation import array_like, float_like, string_like
@@ -341,6 +341,145 @@ class PredictionResultsDelta(PredictionResultsBase):
         var_pred = np.reshape(results_delta.var(), predicted.shape)
 
         super().__init__(predicted, var_pred, **kwds)
+
+
+class PredictionResultsMultinomial(PredictionResultsBase):
+    """
+    Prediction results for the probabilities of the categories of a response.
+
+    .. versionadded:: 0.16.0
+
+    Parameters
+    ----------
+    predicted : ndarray
+        The predicted probabilities, of shape (n, k) with a column for each
+        of the k categories, or of shape (k,) for the probabilities averaged
+        over the rows.
+    var_pred : ndarray
+        The variance of the predicted probabilities, based on the delta
+        method, of the shape of `predicted`.
+    df : int, optional
+        The degrees of freedom of the t distribution.
+    dist : {"norm", "t"}, optional
+        The distribution of the test statistics and confidence intervals. The
+        default is the normal distribution.
+    row_labels : sequence, optional
+        Labels of the rows of a 2-D `predicted`, or of the categories if
+        `predicted` is 1-D.
+    column_labels : sequence, optional
+        Labels of the categories, the columns of a 2-D `predicted`.
+    """
+
+    def __init__(
+        self,
+        predicted,
+        var_pred,
+        df=None,
+        dist=None,
+        row_labels=None,
+        column_labels=None,
+    ):
+        super().__init__(
+            predicted,
+            var_pred,
+            df=df,
+            dist=dist,
+            row_labels=row_labels,
+            column_labels=column_labels,
+        )
+
+    def conf_int(self, method="delta", alpha=0.05, **kwds):
+        """
+        Confidence interval for the predicted probabilities.
+
+        Parameters
+        ----------
+        method : {"delta", "logit"}, optional
+            Method for confidence interval.
+            If method is "delta", then the limits are the probability plus
+            and minus a multiple of its delta method standard error. The
+            confidence interval in this case might reach outside the range
+            of a probability, below zero or above one.
+            If method is "logit", then the delta method is used for the logit
+            ``log(p / (1 - p))`` of the probability ``p`` of each category,
+            and its limits are transformed to probabilities [1]_. These
+            limits are between zero and one. With two categories they are
+            the transformed limits of the linear predictor, the default
+            confidence interval of the ``Logit`` model.
+        alpha : float, optional
+            The significance level for the confidence interval. The default
+            `alpha` = 0.05 returns a 95% confidence interval.
+        **kwds
+            Currently ignored, only for compatibility, consistent signature.
+
+        Returns
+        -------
+        ndarray
+            Array with the lower and the upper limit of the confidence
+            interval of each probability in the last axis. The shape is
+            (n, k, 2) for predictions of shape (n, k), and (k, 2) for
+            averaged predictions of shape (k,).
+
+        References
+        ----------
+        .. [1] Fox, J. and Hong, J. (2009). Effect displays in R for
+           multinomial and proportional-odds logit models: Extensions to the
+           effects package. Journal of Statistical Software, 32(1), 1-24.
+        """
+        method = string_like(method, "method", options=("delta", "logit"), lower=False)
+        alpha = float_like(alpha, "alpha")
+        if not 0 < alpha < 1:
+            raise ValueError(f"alpha must be in the range (0, 1), got {alpha}")
+
+        prob = self.predicted
+        width = self.dist.ppf(1 - alpha / 2.0, *self.dist_args) * self.se
+        if method == "delta":
+            lower, upper = prob - width, prob + width
+        else:
+            # d log(p / (1 - p)) / d p = 1 / (p (1 - p))
+            width = width / (prob * (1 - prob))
+            logit = special.logit(prob)
+            lower, upper = special.expit(logit - width), special.expit(logit + width)
+        return np.stack((lower, upper), axis=-1)
+
+    def summary_frame(self, alpha=0.05):
+        """
+        Summary frame with one row for each predicted probability.
+
+        Parameters
+        ----------
+        alpha : float, optional
+            The significance level for the confidence interval. The default
+            `alpha` = 0.05 returns a 95% confidence interval.
+
+        Returns
+        -------
+        DataFrame
+            A DataFrame with columns 'predicted', 'se', 'ci_lower', 'ci_upper'.
+            For predictions of shape (n, k) it has n * k rows and a
+            MultiIndex with the row and the category. The limits are those
+            of ``conf_int`` with the default ``method``.
+        """
+        ci = self.conf_int(alpha=alpha)
+        to_include = {}
+        to_include["predicted"] = np.ravel(self.predicted)
+        to_include["se"] = np.ravel(self.se)
+        to_include["ci_lower"] = np.ravel(ci[..., 0])
+        to_include["ci_upper"] = np.ravel(ci[..., 1])
+
+        self.table = to_include
+        index = self.row_labels
+        if np.ndim(self.predicted) == 2:
+            nobs, k_categories = self.predicted.shape
+            categories = self.column_labels
+            index = pd.MultiIndex.from_product(
+                (
+                    range(nobs) if index is None else index,
+                    range(k_categories) if categories is None else categories,
+                )
+            )
+        res = pd.DataFrame(to_include, index=index, columns=to_include.keys())
+        return res
 
 
 class PredictionResultsMean(PredictionResultsBase):

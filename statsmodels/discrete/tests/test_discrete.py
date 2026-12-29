@@ -7045,6 +7045,222 @@ def test_mnlogit_multinom_reference():
     assert_allclose(res.aic, 116.151633073, rtol=1e-10)
 
 
+def test_mnlogit_get_prediction_reference():
+    # GH 8925, GH 7888: standard errors and confidence intervals of the
+    # predicted probabilities by the delta method
+    # R 4.3.3, nnet 7.3.19, effects 4.2.2, marginaleffects 0.18.0,
+    # numDeriv 2016.8.1.1; d is the data of _mnlogit_multinom_data
+    # d$y <- factor(d$y)
+    # fit <- multinom(y ~ x1 + x2, data = d, Hess = TRUE, reltol = 1e-15,
+    #                 maxit = 1000, trace = FALSE)
+    # nd <- data.frame(x1 = c(-1, 0, 0.5, 2), x2 = c(0.5, 0, -1, 1.5))
+    # predict(fit, newdata = nd, type = "probs")
+    # ef <- Effect(c("x1", "x2"), fit, xlevels = list(x1 = nd$x1, x2 = nd$x2))
+    # ef$se.prob, ef$lower.prob, ef$upper.prob  # the rows of ef$x that are in nd
+    # predictions(fit, newdata = nd, type = "probs")  # conf.low, conf.high
+    # The standard errors of effects are analytical. Those of marginaleffects
+    # and of sqrt(diag(J %*% vcov(fit) %*% t(J))), with J the numDeriv::jacobian
+    # of the probabilities, differ from them by less than 1e-7. The limits of
+    # effects are those of the logits log(p / (1 - p)) transformed to
+    # probabilities (Fox and Hong 2009), the limits of marginaleffects are
+    # p -/+ qnorm(0.975) * se.
+    endog, exog, _ = _mnlogit_multinom_data()
+    res = MNLogit(endog, exog).fit(disp=0, tol=1e-12)
+    rows = np.array([[1, -1, 0.5], [1, 0, 0], [1, 0.5, -1], [1, 2, 1.5]])
+    prob = [
+        [0.255068124755, 0.0859719366089, 0.658959938636],
+        [0.366947387961, 0.280767897154, 0.352284714885],
+        [0.338952368289, 0.573181393413, 0.087866238299],
+        [0.24385752118, 0.26812587812, 0.4880166007],
+    ]
+    se = [
+        [0.0930885492649, 0.0508637558087, 0.107052922995],
+        [0.0762944347515, 0.0744620988395, 0.0794265949302],
+        [0.0960803579456, 0.103459086837, 0.0538679192502],
+        [0.183097770723, 0.214712013979, 0.262695307885],
+    ]
+    ci_delta = [
+        [[0.072617929576, 0.437518319934], [-0.0137191878018, 0.18566306102],
+         [0.449140046067, 0.868779831205]],
+        [[0.217413031078, 0.516481744844], [0.134824870903, 0.426710923405],
+         [0.196611445013, 0.507957984757]],
+        [[0.150638325323, 0.527266411254], [0.370405300907, 0.775957485918],
+         [-0.0177129419073, 0.193445418505]],
+        [[-0.115007535381, 0.602722577742], [-0.152701937327, 0.688953693566],
+         [-0.0268567221694, 1.00288992357]],
+    ]  # fmt: skip
+    ci_logit = [
+        [[0.115885493868, 0.472143822395], [0.0257687587825, 0.250641313346],
+         [0.431684151447, 0.830940676447]],
+        [[0.233427890482, 0.524576542318], [0.159310077087, 0.445729358538],
+         [0.215641341612, 0.518298514515]],
+        [[0.181173788619, 0.543014044013], [0.369580448333, 0.754675004442],
+         [0.0251528238311, 0.264515138787]],
+        [[0.0440296713453, 0.693082854744], [0.0411437915909, 0.757746489607],
+         [0.108261839393, 0.882127623519]],
+    ]  # fmt: skip
+
+    pred = res.get_prediction(rows)
+    assert_allclose(pred.predicted, prob, rtol=1e-7)
+    assert_allclose(pred.se, se, rtol=1e-6)
+    assert_allclose(pred.tvalues, np.divide(prob, se), rtol=1e-6)
+    # rtol for the numerical derivatives of marginaleffects
+    assert_allclose(pred.conf_int(), ci_delta, rtol=1e-5)
+    assert_allclose(pred.conf_int(method="delta"), ci_delta, rtol=1e-5)
+    assert_allclose(pred.conf_int(method="logit"), ci_logit, rtol=1e-6)
+
+    # The probabilities averaged over the observations
+    # avg_predictions(fit, type = "probs", by = "group")
+    # X <- cbind(1, d$x1, d$x2); b <- as.vector(t(coef(fit)))
+    # prob <- function(b, X) {
+    #   e <- exp(cbind(0, X %*% matrix(b, nrow = 3))); e / rowSums(e)}
+    # Javg <- jacobian(function(b) colMeans(prob(b, X)), b)
+    # sqrt(diag(Javg %*% vcov(fit) %*% t(Javg)))
+    # 0.0571008896123 0.0518081842433 0.0517466937654
+    # The standard errors of marginaleffects differ from these by less than
+    # 3e-8. With a constant the averages are the shares of the categories.
+    avg = np.array([17, 20, 23]) / 60
+    se_avg = np.array([0.0571008896123, 0.0518081842433, 0.0517466937654])
+    crit = stats.norm.ppf(0.975)
+    pred = res.get_prediction(average=True)
+    assert_allclose(pred.predicted, avg, rtol=1e-8)
+    assert_allclose(pred.se, se_avg, rtol=1e-6)
+    ci_avg = np.column_stack([avg - crit * se_avg, avg + crit * se_avg])
+    assert_allclose(pred.conf_int(), ci_avg, rtol=1e-6)
+
+
+@pytest.mark.parametrize("cov_type", ["nonrobust", "HC0"])
+def test_mnlogit_get_prediction_numdiff(cov_type):
+    # the delta method with a numerical derivative of the probabilities, 3
+    # coefficients in each of the 3 equations
+    from statsmodels.tools.numdiff import approx_fprime
+
+    rng = np.random.default_rng(8925)
+    endog, exog = _mnlogit_array_data(nobs=200)
+    endog = endog + (rng.uniform(size=200) < 0.25)
+    res = MNLogit(endog, exog).fit(disp=0, cov_type=cov_type)
+    model = res.model
+    cov = np.asarray(res.cov_params())
+    # the parameters in the order of cov_params, equation by equation
+    params = np.asarray(res.params).ravel(order="F")
+    rows = exog[:6] * 0.9
+    weights = np.linspace(0.5, 1.5, rows.shape[0])
+
+    jac = approx_fprime(
+        params, lambda p: model.predict(p, rows).ravel(), centered=True
+    ).reshape(6, 4, 9)
+    prob = model.predict(params, rows)
+    pred = res.get_prediction(rows)
+    assert_allclose(pred.predicted, prob, rtol=1e-12)
+    assert_allclose(pred.predicted.sum(1), 1, rtol=1e-12)
+    se = np.sqrt(np.einsum("ijp,pq,ijq->ij", jac, cov, jac))
+    assert_allclose(pred.se, se, rtol=1e-6)
+
+    # without exog the predictions are those of the observations
+    pred = res.get_prediction()
+    assert_allclose(pred.predicted, model.predict(params), rtol=1e-12)
+    assert_allclose(pred.se[:6], res.get_prediction(exog[:6]).se, rtol=1e-12)
+
+    # the mean over the rows, with and without weights
+    for agg_weights, w in [(None, np.ones(6)), (weights, weights)]:
+        pred = res.get_prediction(rows, average=True, agg_weights=agg_weights)
+        jac_avg = (w[:, None, None] * jac).mean(0)
+        assert_allclose(pred.predicted, (w[:, None] * prob).mean(0), rtol=1e-12)
+        se_avg = np.sqrt(np.einsum("jp,pq,jq->j", jac_avg, cov, jac_avg))
+        assert_allclose(pred.se, se_avg, rtol=1e-6)
+        assert pred.conf_int().shape == (4, 2)
+
+    with pytest.raises(ValueError, match="which"):
+        res.get_prediction(rows, which="linear")
+    with pytest.raises(ValueError, match="agg_weights"):
+        res.get_prediction(rows, average=True, agg_weights=weights[:5])
+
+
+@pytest.mark.parametrize("use_t", [False, True])
+def test_mnlogit_get_prediction_binary(use_t):
+    # with two categories the predictions are those of Logit, and the limits
+    # of the logits are the transformed limits of the linear predictor
+    endog, exog = _mnlogit_array_data()
+    endog = (endog > 0).astype(int)
+    res = MNLogit(endog, exog).fit(disp=0, tol=1e-12, use_t=use_t)
+    res_logit = Logit(endog, exog).fit(disp=0, tol=1e-12, use_t=use_t)
+    rows = exog[:5] * 1.5
+
+    pred = res.get_prediction(rows)
+    pred_logit = res_logit.get_prediction(rows)
+    assert_allclose(pred.predicted[:, 1], pred_logit.predicted, rtol=1e-8)
+    assert_allclose(pred.se[:, 1], pred_logit.se, rtol=1e-6)
+    assert_allclose(pred.se[:, 0], pred_logit.se, rtol=1e-6)
+    ci = pred.conf_int(method="logit")
+    assert_allclose(ci[:, 1], pred_logit.conf_int(), rtol=1e-6)
+    assert_allclose(ci[:, 0], 1 - pred_logit.conf_int()[:, ::-1], rtol=1e-6)
+    ci = pred.conf_int(method="delta", alpha=0.1)
+    ci_logit = pred_logit.conf_int(method="delta", alpha=0.1)
+    assert_allclose(ci[:, 1], ci_logit, rtol=1e-6)
+
+    pred = res.get_prediction(rows, average=True)
+    pred_logit = res_logit.get_prediction(rows, average=True)
+    assert_allclose(pred.predicted[1], pred_logit.predicted[0], rtol=1e-8)
+    assert_allclose(pred.se[1], pred_logit.se[0], rtol=1e-6)
+    assert_allclose(pred.conf_int()[1], pred_logit.conf_int()[0], rtol=1e-6)
+
+
+def test_mnlogit_get_prediction_labels():
+    # one row for each observation and category in summary_frame
+    endog, exog, _ = _mnlogit_multinom_data()
+    data = pd.DataFrame(
+        {
+            "y": np.array(["train", "car", "bus"])[endog],
+            "x1": exog[:, 1],
+            "x2": exog[:, 2],
+        },
+        index=[f"obs{i}" for i in range(len(endog))],
+    )
+    categories = ["bus", "car", "train"]
+    res = smf.mnlogit("y ~ x1 + x2", data).fit(disp=0)
+    expected = res.model.predict(np.asarray(res.params), exog[:3])
+
+    pred = res.get_prediction(data.iloc[:3])
+    assert pred.predicted.shape == (3, 3)
+    assert pred.se.shape == (3, 3)
+    assert pred.conf_int().shape == (3, 3, 2)
+    assert_allclose(pred.predicted, expected, rtol=1e-12)
+    frame = pred.summary_frame()
+    assert list(frame.columns) == ["predicted", "se", "ci_lower", "ci_upper"]
+    index = pd.MultiIndex.from_product([data.index[:3], categories])
+    assert_index_equal(frame.index, index)
+    assert_allclose(frame["predicted"], expected.ravel(), rtol=1e-12)
+    assert_allclose(frame["se"], pred.se.ravel(), rtol=1e-12)
+    ci = pred.conf_int(alpha=0.1)
+    frame = pred.summary_frame(alpha=0.1)
+    row = [expected[1, 2], pred.se[1, 2], *ci[1, 2]]
+    assert_allclose(frame.loc[("obs1", "train")], row, rtol=1e-12)
+
+    frame = res.get_prediction().summary_frame()
+    index = pd.MultiIndex.from_product([data.index, categories])
+    assert_index_equal(frame.index, index)
+    pred = res.get_prediction(exog[:2], transform=False, row_labels=["a", "b"])
+    index = pd.MultiIndex.from_product([["a", "b"], categories])
+    assert_index_equal(pred.summary_frame().index, index)
+    assert_allclose(pred.predicted, expected[:2], rtol=1e-12)
+
+    # the averages are labelled by the categories
+    frame = res.get_prediction(average=True).summary_frame()
+    assert list(frame.index) == categories
+    assert_allclose(frame["predicted"], [23 / 60, 20 / 60, 17 / 60], rtol=1e-6)
+
+    with pytest.raises(ValueError, match="method"):
+        pred.conf_int(method="endpoint")
+    with pytest.raises(ValueError, match="alpha"):
+        pred.conf_int(alpha=1.5)
+
+    # rows without labels and categories that the model does not set are
+    # labelled by position
+    del res.model._endog_categories
+    frame = res.get_prediction(exog[:2], transform=False).summary_frame()
+    assert_index_equal(frame.index, pd.MultiIndex.from_product([range(2), range(3)]))
+
+
 @pytest.mark.parametrize("model_class", [Logit, Probit])
 def test_binary_derivatives_for_margins(model_class):
     # The derivatives of the predicted probability that the marginal effects use,
