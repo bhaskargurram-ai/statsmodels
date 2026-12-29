@@ -353,6 +353,32 @@ def test_cluster_cov_df_correction():
     pvalues = 2 * scipy.stats.t.sf(np.abs(res.tvalues), 298)
     assert_allclose(res2.pvalues, pvalues, rtol=1e-12)
 
+    # None is the default of both options
+    cov_kwds = {"groups": groups, "use_correction": None, "df_correction": None}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        res3 = mod.fit(
+            0.5, bandwidth_scale="resid", cov_type="cluster", cov_kwds=cov_kwds
+        )
+    assert_allclose(res3.bse, res.bse, rtol=1e-12)
+    assert res3.df_resid_inference == 29
+    assert res3.cov_kwds["use_correction"] is True
+    assert res3.cov_kwds["df_correction"] is True
+
+
+def test_cluster_cov_row_order():
+    # the observations of a cluster do not have to be in adjacent rows
+    endog, exog, groups = _cluster_data()
+    cov_kwds = {"groups": groups}
+    res = QuantReg(endog, exog).fit(0.5, cov_type="cluster", cov_kwds=cov_kwds)
+    order = np.random.default_rng(0).permutation(endog.shape[0])
+    cov_kwds = {"groups": groups[order]}
+    res2 = QuantReg(endog[order], exog[order]).fit(
+        0.5, cov_type="cluster", cov_kwds=cov_kwds
+    )
+    assert_allclose(res2.params, res.params, rtol=1e-10)
+    assert_allclose(res2.cov_params(), res.cov_params(), rtol=1e-8)
+
 
 def test_cluster_cov_simulation():
     # The clustered standard error is close to the standard deviation of the
@@ -950,10 +976,6 @@ def test_fit_invalid_options_raise():
     "kwargs, names",
     [
         ({"use_t": False}, "use_t"),
-        ({"cov_type": "HC0"}, "cov_type"),
-        # only used by cov_type="cluster"
-        ({"cov_kwds": {"groups": np.arange(50) // 5}}, "cov_kwds"),
-        ({"cov_type": "HC0", "cov_kwds": {}}, "cov_kwds, cov_type"),
         ({"start_params": [0.0, 1.0], "maxiter": 5}, "maxiter, start_params"),
     ],
 )
@@ -973,6 +995,41 @@ def test_fit_unknown_kwargs_warn(kwargs, names):
     assert_allclose(res.bse, expected.bse, rtol=1e-12)
     assert res.use_t
     assert res.cov_type == "robust"
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"cov_type": "HC0"}, "cov_type='HC0' is not available"),
+        ({"cov_type": "HC0", "cov_kwds": {}}, "cov_type='HC0' is not available"),
+        # a misspelt "cluster" does not give the clustered covariance
+        (
+            {"cov_type": "clustered", "cov_kwds": {"groups": np.arange(50) // 5}},
+            "cov_type='clustered' is not available",
+        ),
+        (
+            {"cov_kwds": {"groups": np.arange(50) // 5}},
+            'cov_kwds is only used by cov_type="cluster"',
+        ),
+    ],
+)
+def test_fit_cov_type_not_available_warns(kwargs, message):
+    # cov_type and cov_kwds were ignored as unknown keyword arguments. Without
+    # cov_type="cluster" they still are; they will raise after 0.18
+    rs = np.random.default_rng(30)
+    X = sm.add_constant(rs.standard_normal(50))
+    y = X @ np.array([1.0, 2.0]) + rs.standard_normal(50)
+    expected = QuantReg(y, X).fit(0.25, bandwidth_scale="resid")
+    with pytest.warns(FutureWarning, match=message) as rec:
+        res = QuantReg(y, X).fit(0.25, bandwidth_scale="resid", **kwargs)
+    assert len(rec) == 1
+    assert rec[0].filename == __file__
+    assert "The only cov_type is \"cluster\"" in str(rec[0].message)
+    assert "ValueError after statsmodels 0.18 is released" in str(rec[0].message)
+    assert_allclose(res.params, expected.params, rtol=1e-12)
+    assert_allclose(res.bse, expected.bse, rtol=1e-12)
+    assert res.cov_type == "robust"
+    assert not hasattr(res, "n_groups")
 
 
 @pytest.mark.parametrize("vcov", ["robust", "iid"])

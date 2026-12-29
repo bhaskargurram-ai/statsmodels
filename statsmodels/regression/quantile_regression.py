@@ -237,12 +237,14 @@ class QuantReg(RegressionModel):
               in `cov_kwds`. It uses the kernel estimate of the density of
               the errors at each observation and requires ``vcov="robust"``.
 
-            Any other value is not used and warns, as the keyword arguments
-            in ``**kwargs`` do.
+            Any other value is ignored with a FutureWarning, as it was when
+            ``cov_type`` was one of the keyword arguments in ``**kwargs``,
+            and will raise a ValueError after statsmodels 0.18 is released.
 
             .. versionadded:: 0.16.0
         cov_kwds : dict, optional
-            Options of ``cov_type="cluster"``:
+            Options of ``cov_type="cluster"``, ignored with a FutureWarning
+            without it:
 
             - groups : array_like, required. Label of the cluster of each
               observation. If rows with missing values were dropped
@@ -297,19 +299,39 @@ class QuantReg(RegressionModel):
         of the density of the errors at each observation, as for
         ``vcov="robust"``, the sum is over the clusters, and :math:`\psi_g`
         has the elements :math:`q - 1(e_i \le 0)` for the residuals
-        :math:`e_i` of cluster :math:`g`. Residuals that are smaller in
-        absolute value than 1e-4 times the median absolute residual count as
-        zero: the estimate interpolates as many observations as there are
-        parameters, and the sign of their residuals is rounding noise. The
-        reference has no small sample correction, ``use_correction=False``.
+        :math:`e_i` of cluster :math:`g`. The reference has no small sample
+        correction, ``use_correction=False``.
+
+        Residuals that are smaller in absolute value than 1e-4 times the
+        median absolute residual count as zero: the estimate interpolates as
+        many observations as there are parameters, and the sign of their
+        residuals is rounding noise. The reference has :math:`1(e_i < 0)`,
+        which differs only for these residuals; counting them as zero follows
+        the Stata command qreg2 of its authors.
+
+        The iterations usually leave the residuals of the interpolated
+        observations near 1e-6 in the units of ``endog``, whatever its scale.
+        The rule therefore recognises them reliably only if the median
+        absolute residual is well above 0.1, and the standard errors of
+        ``cov_type="cluster"`` depend on the units of ``endog`` more than
+        those of ``vcov="robust"`` do.
         """
         clustered = isinstance(cov_type, str) and cov_type.lower() == "cluster"
-        if not clustered:
-            # ignored with a warning, as before they were named arguments
-            if cov_type is not None:
-                kwargs["cov_type"] = cov_type
-            if cov_kwds is not None:
-                kwargs["cov_kwds"] = cov_kwds
+        if not clustered and (cov_type is not None or cov_kwds is not None):
+            # Both were ignored with the warning for unknown keyword
+            # arguments below before they were arguments of fit
+            if cov_type is None:
+                ignored = "cov_kwds is only used by cov_type=\"cluster\""
+            else:
+                ignored = f"cov_type={cov_type!r} is not available"
+            warnings.warn(
+                f"{ignored} in QuantReg.fit and is ignored: the covariance "
+                "of the parameters is the one of vcov. The only cov_type is "
+                "\"cluster\". This is deprecated and will raise a ValueError "
+                "after statsmodels 0.18 is released.",
+                FutureWarning,
+                stacklevel=_stacklevel_outside_statsmodels(),
+            )
         if kwargs:
             names = ", ".join(sorted(kwargs))
             warnings.warn(
@@ -512,10 +534,11 @@ def _check_cluster_cov_kwds(model, cov_kwds):
             f"groups must have one label for each of the {nobs} observations, "
             f"got {groups.shape[0]} labels."
         )
-    use_correction = bool_like(
-        cov_kwds.get("use_correction", True), "use_correction"
+    # None is the default of both, as a missing keyword
+    use_correction, df_correction = (
+        True if cov_kwds.get(name) is None else bool_like(cov_kwds[name], name)
+        for name in ("use_correction", "df_correction")
     )
-    df_correction = bool_like(cov_kwds.get("df_correction", True), "df_correction")
     return groups, use_correction, df_correction
 
 
@@ -530,7 +553,10 @@ def _check_function_score(exog, resid, q):
     # Their residuals are zero only up to the precision of the estimate, so
     # their sign is noise. qreg2 of Machado, Parente and Santos Silva sets
     # residuals below 1e-7 times the median absolute residual to zero for a
-    # linear programming estimate; the IRLS estimate is less precise.
+    # linear programming estimate. The IRLS floors the absolute residuals at
+    # 1e-6 and usually leaves those of the interpolated observations near it,
+    # in the units of endog, whatever the scale of endog. The larger factor
+    # finds them reliably only if the median is well above 0.1.
     abs_resid = np.abs(resid)
     zero = abs_resid < 1e-4 * np.median(abs_resid)
     psi = q - ((resid <= 0) | zero)
