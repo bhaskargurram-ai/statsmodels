@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 import scipy.stats
 
+from statsmodels import option_context
 import statsmodels.api as sm
 from statsmodels.base.model import GenericLikelihoodModel
 from statsmodels.formula._manager import FormulaManager
@@ -21,7 +22,11 @@ from statsmodels.regression.quantile_regression import (
     hall_sheather,
 )
 from statsmodels.tools.numdiff import approx_fprime
-from statsmodels.tools.sm_exceptions import ConvergenceWarning, IterationLimitWarning
+from statsmodels.tools.sm_exceptions import (
+    ConvergenceWarning,
+    IterationLimitWarning,
+    LabelMatchingWarning,
+)
 
 from .results.results_quantile_regression import (
     Rquantreg,
@@ -423,6 +428,47 @@ def test_cluster_cov_row_order():
     )
     assert_allclose(res2.params, res.params, rtol=1e-10)
     assert_allclose(res2.cov_params(), res.cov_params(), rtol=1e-8)
+    assert res.cov_type == res2.cov_type == "cluster"
+
+
+@pytest.mark.parametrize("option", [False, True])
+def test_cluster_cov_groups_match_labels(option):
+    # A Series of labels is paired with the rows of the model as in the other
+    # models: by label with future.match_labels, and until that is the
+    # default by position, with a warning where the two differ
+    endog, exog, groups = _cluster_data()
+    index = pd.Index([f"r{i}" for i in range(endog.shape[0])])
+    mod = QuantReg(pd.Series(endog, index=index), pd.DataFrame(exog, index=index))
+    order = np.random.default_rng(0).permutation(endog.shape[0])
+
+    def bse(labels):
+        cov_kwds = {"groups": labels}
+        res = mod.fit(
+            0.5, bandwidth_scale="resid", cov_type="cluster", cov_kwds=cov_kwds
+        )
+        return res.bse
+
+    matched = bse(groups)
+    by_position = bse(groups[order])
+    assert np.all(by_position < 0.7 * matched)
+    series = pd.Series(groups, index=index)
+    reordered = series.iloc[order]
+    other = pd.Series(groups, index="z" + index)
+    with option_context("future.match_labels", option):
+        assert_allclose(bse(series), matched, rtol=1e-12)
+        # a default index is paired by position
+        assert_allclose(bse(pd.Series(groups[order])), by_position, rtol=1e-12)
+        if option:
+            assert_allclose(bse(reordered), matched, rtol=1e-12)
+            with pytest.raises(ValueError, match="different labels"):
+                bse(other)
+        else:
+            with pytest.warns(LabelMatchingWarning, match="another order") as rec:
+                assert_allclose(bse(reordered), by_position, rtol=1e-12)
+            assert len(rec) == 1
+            assert rec[0].filename == __file__
+            with pytest.warns(LabelMatchingWarning, match="different labels"):
+                assert_allclose(bse(other), matched, rtol=1e-12)
 
 
 def test_cluster_cov_simulation():
@@ -1769,6 +1815,7 @@ def test_cluster_cov_units_of_endog(base, factor):
     res_units = fit(factor)
     assert_allclose(res_units.params / factor, res.params / base, rtol=1e-7)
     assert_allclose(res_units.bse / factor, res.bse / base, rtol=1e-7)
+    assert res.cov_type == res_units.cov_type == "cluster"
 
 
 # R 4.6.2, quantreg 6.1, rq and summary(se="ker"). engel is foodexp on income,
@@ -2007,3 +2054,4 @@ def test_cluster_cov_collinear(use_correction):
     var_full = np.sum(exog @ res_full.cov_params() * exog, axis=1)
     var = np.sum(collinear @ res.cov_params() * collinear, axis=1)
     assert_allclose(var, var_full, rtol=1e-6)
+    assert res.cov_type == res_full.cov_type == "cluster"
