@@ -265,7 +265,9 @@ class QuantReg(RegressionModel):
             - use_correction : bool, optional. If True (default), the
               covariance is multiplied by
               ``G / (G - 1) * (nobs - 1) / (nobs - k_params)``, where ``G``
-              is the number of clusters, as for the other models.
+              is the number of clusters, as for the other models. If columns
+              of ``exog`` are collinear, ``k_params`` is the rank of
+              ``exog``.
             - df_correction : bool, optional. If True (default), the p-values
               and confidence intervals use the t distribution with ``G - 1``
               degrees of freedom, ``df_resid_inference`` of the results,
@@ -332,12 +334,12 @@ class QuantReg(RegressionModel):
         which differs only for these residuals; counting them as zero follows
         the Stata command qreg2 of its authors.
 
-        The iterations usually leave the residuals of the interpolated
-        observations near 1e-6 in the units of ``endog``, whatever its scale.
-        The rule therefore recognises them reliably only if the median
-        absolute residual is well above 0.1, and the standard errors of
-        ``cov_type="cluster"`` depend on the units of ``endog`` more than
-        those of ``vcov="robust"`` do.
+        The rule is relative to the residuals, so that the standard errors
+        of ``cov_type="cluster"`` follow the units of ``endog`` and of the
+        columns of ``exog`` as those of ``vcov="robust"`` do. If the
+        iterations stop at ``max_iter``, the residuals of the interpolated
+        observations can be larger than the rule allows for, and their scores
+        then have the sign of these residuals.
         """
         clustered = isinstance(cov_type, str) and cov_type.lower() == "cluster"
         if not clustered and (cov_type is not None or cov_kwds is not None):
@@ -599,10 +601,9 @@ def _check_function_score(exog, resid, q):
     # Their residuals are zero only up to the precision of the estimate, so
     # their sign is noise. qreg2 of Machado, Parente and Santos Silva sets
     # residuals below 1e-7 times the median absolute residual to zero for a
-    # linear programming estimate. The IRLS floors the absolute residuals at
-    # 1e-6 and usually leaves those of the interpolated observations near it,
-    # in the units of endog, whatever the scale of endog. The larger factor
-    # finds them reliably only if the median is well above 0.1.
+    # linear programming estimate. The IRLS is less precise: in simulations
+    # it left those of the interpolated observations at up to 2e-5 times the
+    # median, in any units of endog, unless it stopped at max_iter.
     abs_resid = np.abs(resid)
     zero = abs_resid < 1e-4 * np.median(abs_resid)
     psi = q - ((resid <= 0) | zero)
@@ -676,7 +677,8 @@ def _kernel_cov(
         (2016), which allows the errors to be correlated within clusters.
     use_correction : bool, optional
         Small sample correction of the clustered covariance,
-        ``G / (G - 1) * (nobs - 1) / (nobs - k_params)`` with ``G`` clusters.
+        ``G / (G - 1) * (nobs - 1) / (nobs - k_params)`` with ``G`` clusters
+        and ``k_params`` the rank of `exog`.
 
     Returns
     -------
@@ -716,7 +718,8 @@ def _kernel_cov(
             if groups is None:
                 cov = q * (1 - q) * xfxi @ np.dot(basis.T, basis) @ xfxi
             else:
-                # the meat sums the scores within each cluster
+                # the meat sums the scores within each cluster. They are
+                # the scores of the basis, as the bread is
                 from statsmodels.stats.sandwich_covariance import cov_cluster
 
                 score = _check_function_score(basis, resid, q)
