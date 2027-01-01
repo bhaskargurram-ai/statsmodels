@@ -143,6 +143,12 @@ class OrderedModel(GenericLikelihoodModel):
 
     The model will raise a ValueError if a remaining constant is detected.
 
+    .. versionchanged:: 0.16.0
+
+       A ``SpecificationWarning`` is raised if the columns of ``exog`` are
+       linearly dependent, that is, if the design matrix is numerically rank
+       deficient.
+
     ``bootstrap`` of the results raises a ValueError if a bootstrap sample does
     not contain all levels of endog, because the thresholds of the levels that
     are not in the sample are not identified.
@@ -216,6 +222,16 @@ class OrderedModel(GenericLikelihoodModel):
             raise ValueError("There should not be a constant in the model")
 
         self._initialize_labels(labels, k_levels=k_levels)
+
+        # GenericLikelihoodModel initializes df_model to rank(exog) - 1, and
+        # to nan without exog.
+        if self.df_model + 1 < self.k_vars:
+            warnings.warn(
+                "The design matrix is numerically rank deficient. Individual "
+                "coefficients and standard errors may be unreliable.",
+                SpecificationWarning,
+                stacklevel=_stacklevel_outside_statsmodels(),
+            )
 
         # adjust df
         self.k_extra = self.k_levels - 1

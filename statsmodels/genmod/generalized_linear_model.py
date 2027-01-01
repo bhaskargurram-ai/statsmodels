@@ -3038,9 +3038,10 @@ class GLMResults(base.LikelihoodModelResults):
 
         for key in getattr(model, "_null_drop_keys", []):
             del kwargs[key]
-        start_params = np.atleast_1d(self.family.link(endog.mean()))
         oe = self.model._offset_exposure
         if not (np.size(oe) == 1 and oe == 0):
+            # not without offset, the link of NominalGEE is not implemented
+            start_params = np.atleast_1d(self.family.link(endog.mean()))
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", DomainWarning)
                 mod = GLM(endog, exog, family=self.family, **kwargs)
@@ -3417,6 +3418,11 @@ class GLMResults(base.LikelihoodModelResults):
 
            The t distribution uses ``df_resid_inference`` instead of
            ``df_resid`` if the results have it.
+
+        .. versionchanged:: 0.16.0
+
+           ``average`` and ``agg_weights`` are used with ``which="linear"``.
+           They were ignored.
         """
 
         import statsmodels.regression._prediction as linpred
@@ -3561,6 +3567,15 @@ class GLMResults(base.LikelihoodModelResults):
             return eim, True
         return np.maximum(weights, 0), False
 
+    def _inverse_information(self, wexog):
+        """
+        Inverse of the information matrix for the influence measures
+
+        `wexog` is the exog multiplied by the square root of `_hat_weights`.
+        """
+        wexog_pinv = np.linalg.pinv(wexog)
+        return wexog_pinv @ wexog_pinv.T
+
     def get_hat_matrix_diag(self, observed=True):
         """
         Compute the diagonal of the hat matrix
@@ -3603,7 +3618,8 @@ class GLMResults(base.LikelihoodModelResults):
         ----------
         observed : bool, optional
             If true, then observed hessian is used in the hat matrix
-            computation. If false, then the expected hessian is used.
+            computation and in the one-step changes of the parameters. If
+            false, then the expected hessian is used.
             In the case of a canonical link function both are the same.
 
             .. versionchanged:: 0.16.0
@@ -3622,6 +3638,15 @@ class GLMResults(base.LikelihoodModelResults):
         See Also
         --------
         statsmodels.stats.outliers_influence.GLMInfluence
+
+        Notes
+        -----
+        .. versionchanged:: 0.16.0
+
+           The changes of the parameters, of the linear predictor and of the
+           fitted values, and Cook's distance are corrected for models with
+           ``freq_weights``, with a decreasing link function or, if `observed`
+           is true, with a non-canonical link, see ``GLMInfluence``.
         """
         from statsmodels.stats.outliers_influence import GLMInfluence
 

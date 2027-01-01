@@ -1726,10 +1726,19 @@ def power_ztost_prop(
 
     works vectorized
 
+    With ``dist='norm'`` and the default ``discrete=True`` and
+    ``continuity=0``, the limits of the rejection region are counts, and the
+    normal distribution is used between them without a continuity correction.
+    This omits about one count, so that the power is below the exact power of
+    ``dist='binom'``, for example by up to 0.09 for equivalence limits 0.4 and
+    0.6, ``p_alt=0.5`` and 80 to 400 observations. With ``discrete=False`` the
+    power is the usual normal approximation with critical values that are not
+    rounded, and ``discrete=True`` with ``continuity=1`` is close to
+    ``dist='binom'``.
+
     **verification:**
 
-    The ``dist='binom'`` results match PASS,
-    The ``dist='norm'`` results look reasonable, but no benchmark is available.
+    The ``dist='binom'`` results match PASS.
 
     .. versionchanged:: 0.16.0
 
@@ -1889,7 +1898,9 @@ def proportions_ztest(count, nobs, value=None, alternative="two-sided", prop_var
         sample and ``p2`` of the second one.
     prop_var : False or float in (0, 1), optional
         If prop_var is false, then the variance of the proportion estimate is
-        calculated based on the sample proportion. Alternatively, a proportion
+        calculated based on the sample proportion. In the two-sample test, this
+        is the proportion of the pooled samples if value is 0, and the
+        proportion of each sample if it is not. Alternatively, a proportion
         can be specified to calculate this variance. Common use case is to
         use the proportion under the Null hypothesis to specify the variance
         of the proportion estimate.
@@ -1928,6 +1939,12 @@ def proportions_ztest(count, nobs, value=None, alternative="two-sided", prop_var
     produces the same p-value as ``proportions_chisquare``, since the
     chisquare is the distribution of the square of a standard normal
     distribution.
+
+    .. versionchanged:: 0.16.0
+
+       The two-sample test with a nonzero ``value`` uses the variances of the
+       two samples. It used the variance of the pooled samples, which is only
+       valid if the proportions are equal under the null hypothesis.
 
     .. versionchanged:: 0.16.0
 
@@ -1998,6 +2015,10 @@ def proportions_ztest(count, nobs, value=None, alternative="two-sided", prop_var
             )
         p_pooled = prop_var
     var_ = p_pooled * (1 - p_pooled) * nobs_fact
+    if k_sample == 2 and not prop_var:
+        # pooling is only valid if the proportions are equal under the null
+        var_unpooled = np.sum(prop * (1 - prop) / nobs)
+        var_ = np.where(np.asarray(value) == 0, var_, var_unpooled)[()]
     std_diff = np.sqrt(var_)
     from statsmodels.stats.weightstats import _zstat_generic2
 
@@ -2024,7 +2045,9 @@ def proportions_ztost(count, nobs, low, upp, prop_var="sample"):
         prop_var determines which proportion is used for the calculation
         of the standard deviation of the proportion estimate
         The available options for string are 'sample' (default), 'null' and
-        'limits'. If prop_var is a float, then it is used directly.
+        'limits'. If prop_var is a float, then it is used directly. 'null'
+        and 'limits' are only available for one sample: with two samples, low
+        and upp are differences and not proportions.
 
     Returns
     -------
@@ -2037,7 +2060,14 @@ def proportions_ztost(count, nobs, low, upp, prop_var="sample"):
 
     Notes
     -----
-    checked only for 1 sample case
+    With two samples and ``prop_var='sample'``, the variances of the two samples
+    are used at a nonzero margin, see ``proportions_ztest``.
+
+    .. versionchanged:: 0.16.0
+
+       With two samples, the variance of the pooled samples is not used at
+       nonzero margins, and ``prop_var`` of 'null' or 'limits' raises a
+       ``ValueError``. The p-values of these cases were wrong.
 
     .. versionchanged:: 0.16.0
 
@@ -2059,6 +2089,11 @@ def proportions_ztost(count, nobs, low, upp, prop_var="sample"):
     if np.any(np.asarray(low) >= np.asarray(upp)):
         raise ValueError(
             f"the equivalence interval must satisfy low < upp, got low={low}, upp={upp}"
+        )
+    if prop_var in ("limits", "null") and np.broadcast(count, nobs).size == 2:
+        raise ValueError(
+            f"prop_var={prop_var!r} is only available for one sample, because low "
+            "and upp are not proportions with two samples"
         )
     if prop_var == "limits":
         prop_var_low = low
@@ -3019,7 +3054,9 @@ def score_test_proportions_2indep(
             p = np.copysign(1.0, q) * np.sqrt(
                 (tmp2 / (3 * tmp3)) ** 2 - tmp1 / (3 * tmp3)
             )
-            a = (np.pi + np.arccos(q / p**3)) / 3
+            # rounding can put q / p**3 outside of [-1, 1] if the cubic has
+            # a double root, for some tables with a count of 0 or nobs
+            a = (np.pi + np.arccos(np.clip(q / p**3, -1, 1))) / 3
 
             prop0 = 2 * p * np.cos(a) - tmp2 / (3 * tmp3)
             prop1 = prop0 + diff
@@ -3721,9 +3758,8 @@ def _std_2prop_power(diff, p2, ratio=1, alpha=0.05, value=0):
 
     helper function for power and sample size computation
     """
-    if value != 0:
-        msg = "non-zero diff under null, value, is not yet implemented"
-        raise NotImplementedError(msg)
+    if not -1 < value < 1:
+        raise ValueError(f"value must be in the range (-1, 1), got {value}")
 
     nobs_ratio = ratio
     p1 = p2 + diff
@@ -3731,7 +3767,16 @@ def _std_2prop_power(diff, p2, ratio=1, alpha=0.05, value=0):
     # be useful for different options for the null variance
     p_pooled = (p1 + p2 * ratio) / (1 + ratio)
     # probabilities for the variance for the null statistic
-    p1_vnull, p2_vnull = p_pooled, p_pooled
+    if value == 0:
+        p1_vnull, p2_vnull = p_pooled, p_pooled
+    else:
+        # Constrained maximum likelihood estimate under the null,
+        # p1 - p2 = value, at the proportions of the alternative. This is the
+        # estimate of the score test with nobs1 = 1 and nobs2 = ratio.
+        res = score_test_proportions_2indep(
+            p1, 1, p2 * ratio, ratio, value=value, compare="diff", correction=False
+        )
+        p1_vnull, p2_vnull = res.prop1_null, res.prop2_null
     p2_alt = p2
     p1_alt = p2_alt + diff
 
@@ -3749,7 +3794,7 @@ class PowerProportionsResult(NamedTuple):
     power : float
         Power of the test.
     p_pooled : float
-        Pooled proportion, used for `std_null`.
+        Pooled proportion, used for `std_null` if ``value`` is zero.
     std_null : float
         Standard error of the difference under the null hypothesis
         (without ``sqrt(nobs1)``).
@@ -3793,7 +3838,16 @@ def power_proportions_2indep(
     This assumes that the variance is based on the pooled proportion
     under the null and the non-pooled variance under the alternative
 
+    If ``value`` is not zero, then this is the power of the score test for
+    the null hypothesis that the difference of the proportions is ``value``,
+    for example a non-inferiority margin. The variance under the null is then
+    based on the constrained maximum likelihood estimate of the proportions,
+    see Notes.
+
     .. versionchanged:: 0.16.0
+
+       ``value`` can be different from zero. This raised a
+       ``NotImplementedError``.
 
        NumPy integer and boolean sample sizes are converted to double. The square roots
        of int8 and uint8 sample sizes were half precision, which changed the power.
@@ -3828,11 +3882,13 @@ def power_proportions_2indep(
         Significance level, e.g., 0.05, is the probability of a type I
         error, that is wrong rejections if the Null Hypothesis is true.
     value : float, optional
-        currently only `value=0`, i.e., equality testing, is supported
+        Difference between proportion 1 and 2 under the null hypothesis, in
+        the interval (-1, 1). The default 0 is the test for equality.
     alternative : {'two-sided', 'larger', 'smaller'}, optional
         Alternative hypothesis whether the power is calculated for a
         two-sided (default) or one sided test. The one-sided test can be
-        either 'larger', 'smaller'.
+        either 'larger', 'smaller', that is the difference of the proportions
+        is larger or smaller than ``value``.
     return_results : bool, optional
         If true, then a results instance with extra information is returned,
         otherwise only the computed power is returned.
@@ -3844,6 +3900,57 @@ def power_proportions_2indep(
         :class:`PowerProportionsResult` namedtuple is returned.
         If return_results is False, then only the power is returned as a
         float, or as an ndarray if an argument is array_like.
+
+    See Also
+    --------
+    samplesize_proportions_2indep_onetail : Sample size for a given power.
+    test_proportions_2indep : Hypothesis test for two independent proportions.
+
+    Notes
+    -----
+    The power is based on the normal distribution of the difference of the
+    sample proportions, with the standard deviation ``std_null`` under the
+    null hypothesis and ``std_alt`` under the alternative.
+
+    If ``value`` is not zero, then ``std_null`` uses the proportions that
+    maximize the likelihood under the constraint ``p1 - p2 = value`` when the
+    proportions in the samples are those of the alternative, [1]_. These are
+    the constrained estimates in the score test of
+    :func:`test_proportions_2indep` with ``method="score"`` and
+    ``compare="diff"``. The power does not include the small sample
+    correction of the variance, ``correction``, of that test. The constrained
+    estimates are the pooled proportion if ``value`` is zero.
+
+    References
+    ----------
+    .. [1] Farrington, C. P., and G. Manning. 1990. "Test Statistics and
+       Sample Size Formulae for Comparative Binomial Trials with Null
+       Hypothesis of Non-Zero Risk Difference or Non-Unity Relative Risk."
+       Statistics in Medicine 9 (12): 1447-54.
+
+    Examples
+    --------
+    Power of a non-inferiority test with margin 0.1, if both proportions are
+    0.75 and there are 300 observations in each sample. The null hypothesis is
+    that the first proportion is smaller than the second by 0.1 or more.
+
+    >>> from statsmodels.stats.proportion import power_proportions_2indep
+    >>> res = power_proportions_2indep(
+    ...     0, 0.75, 300, alpha=0.025, value=-0.1, alternative="larger"
+    ... )
+    >>> print(f"{res.power:.4f}")
+    0.8064
+
+    The sample size in each group for a power of 0.9
+
+    >>> from statsmodels.stats.proportion import (
+    ...     samplesize_proportions_2indep_onetail,
+    ... )
+    >>> nobs1 = samplesize_proportions_2indep_onetail(
+    ...     0, 0.75, 0.9, alpha=0.025, value=-0.1, alternative="larger"
+    ... )
+    >>> print(f"{nobs1:.2f}")
+    394.91
     """
     match = _match_elementwise(
         diff,
@@ -3884,7 +3991,7 @@ def power_proportions_2indep(
     )
 
     pow_ = normal_power_het(
-        diff,
+        diff - value,
         nobs1,
         alpha,
         std_null=std_null,
@@ -3921,6 +4028,9 @@ def samplesize_proportions_2indep_onetail(
     which is negligible in the common case when alternative and null are
     far apart.
 
+    The standard deviations under the null and under the alternative are
+    those of :func:`power_proportions_2indep`.
+
     Parameters
     ----------
     diff : float or array_like
@@ -3937,7 +4047,11 @@ def samplesize_proportions_2indep_onetail(
         Significance level, e.g., 0.05, is the probability of a type I
         error, that is wrong rejections if the Null Hypothesis is true.
     value : float, optional
-        Currently only `value=0`, i.e., equality testing, is supported
+        Difference between proportion 1 and 2 under the null hypothesis, in
+        the interval (-1, 1). The default 0 is the test for equality. If
+        ``value`` is not zero, then the variance under the null is based on
+        the constrained maximum likelihood estimate of the proportions, as in
+        the score test for the difference.
     alternative : {'two-sided', 'larger', 'smaller'}, optional
         Alternative hypothesis whether the power is calculated for a
         two-sided (default) or one sided test. In the case of a one-sided
@@ -3949,9 +4063,16 @@ def samplesize_proportions_2indep_onetail(
         Number of observations in sample 1. An ndarray if an argument is
         array_like, a Series if diff or prop2 is a Series.
 
+    See Also
+    --------
+    power_proportions_2indep : Power for a given sample size.
+
     Notes
     -----
     .. versionchanged:: 0.16.0
+
+       ``value`` can be different from zero. This raised a
+       ``NotImplementedError``.
 
        Complex ``diff``, ``prop2``, ``power``, ``ratio``, ``alpha`` and ``value`` with a
        nonzero imaginary part are deprecated and give a ``FutureWarning``. They will
@@ -4019,7 +4140,7 @@ def samplesize_proportions_2indep_onetail(
     )
 
     nobs = normal_sample_size_one_tail(
-        diff, power, alpha, std_null=std_null, std_alternative=std_alt
+        diff - value, power, alpha, std_null=std_null, std_alternative=std_alt
     )
     return _wrap_results(match, nobs)
 

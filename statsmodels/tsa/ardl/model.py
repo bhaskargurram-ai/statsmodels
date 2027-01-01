@@ -1187,7 +1187,9 @@ class ARDLResults(AutoRegResults):
         scale: float = 1.0,
         use_t: bool = False,
     ):
-        super().__init__(model, params, normalized_cov_params, scale, use_t=use_t)
+        super().__init__(
+            model, params, cov_params, normalized_cov_params, scale, use_t=use_t
+        )
         self._cache = {}
         self._params = params
         self._nobs = model.nobs
@@ -1198,7 +1200,6 @@ class ARDLResults(AutoRegResults):
         if self._ar_lags:
             self._max_lag = max(self._ar_lags)
         self._hold_back = self.model.hold_back
-        self.cov_params_default = cov_params
 
     @Appender(remove_parameters(ARDL.predict.__doc__, "params"))
     def predict(
@@ -2880,11 +2881,21 @@ class UECMResults(ARDLResults):
 
     @cache_readonly
     def ci_pvalues(self) -> np.ndarray | pd.Series:
-        """P-values of normalized cointegrating relationship"""
+        """
+        P-values of normalized cointegrating relationship
+
+        They use the Student t distribution with ``df_resid`` degrees of
+        freedom if ``use_t`` is True, and the normal distribution otherwise.
+
+        .. versionchanged:: 0.16.0
+
+           The normal distribution was used also if ``use_t`` is True.
+        """
+        dist = stats.t(self.df_resid) if self.use_t else stats.norm()
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            # 2 * (1 - stats.norm.cdf(|t|)) loses the upper tail
-            pvalues = 2 * stats.norm.sf(np.abs(self.ci_tvalues))
+            # 2 * (1 - cdf(|t|)) loses the upper tail
+            pvalues = 2 * dist.sf(np.abs(self.ci_tvalues))
         return self._ci_wrap(pvalues, "ci_pvalues")
 
     def ci_conf_int(self, alpha: float = 0.05) -> Float64Array | pd.DataFrame:
@@ -2935,9 +2946,13 @@ class UECMResults(ARDLResults):
         Summary
             A table of the parameters of the relationship with their
             standard errors, t-values, p-values and confidence intervals.
+
+            .. versionchanged:: 0.16.0
+
+               The intervals use ``alpha``. They were always 95% intervals.
         """
 
-        def _ci(alpha=alpha):
+        def _ci(alpha):
             return np.asarray(self.ci_conf_int(alpha))
 
         smry = Summary()
@@ -2956,7 +2971,7 @@ class UECMResults(ARDLResults):
             conf_int=_ci,
             model=model,
         )
-        tab = summary_params(data)
+        tab = summary_params(data, alpha=alpha, use_t=self.use_t)
         tab.title = "Cointegrating Vector"
         smry.tables.append(tab)
 

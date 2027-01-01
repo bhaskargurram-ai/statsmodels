@@ -22,6 +22,7 @@ from statsmodels.discrete.discrete_model import (
     NegativeBinomialP,
     Poisson,
     Probit,
+    _AlphaBoundaryResultsMixin,
     _discrete_results_docs,
     _DiscreteResultsWrapper,
     _log_alpha_start_params,
@@ -320,14 +321,14 @@ class GenericZeroInflated(CountModel):
         )
 
         if np.size(alpha) == 1 and alpha != 0:
+            # do not penalize the dispersion parameter if alpha is a scalar.
+            # k_exog and k_extra include it
+            k_dispersion = self.k_extra - self.k_inflate
             k_params = self.k_exog + self.k_inflate
             alpha = alpha * np.ones(k_params)
-        extra = self.k_extra - self.k_inflate
-        alpha_p = (
-            alpha[: -(self.k_extra - extra)]
-            if (self.k_extra and np.size(alpha) > 1)
-            else alpha
-        )
+            alpha[k_params - k_dispersion :] = 0
+        # the parameters of the inflation model are first
+        alpha_p = alpha[self.k_inflate :] if np.size(alpha) > 1 else alpha
         if start_params is None:
             offset = getattr(self, "offset", 0) + getattr(self, "exposure", 0)
             if np.size(offset) == 1 and offset == 0:
@@ -985,6 +986,14 @@ class ZeroInflatedGeneralizedPoisson(GenericZeroInflated):
         A reference to the exogenous design.
     exog_infl : ndarray
         A reference to the zero-inflated exogenous design.
+
+    Notes
+    -----
+    .. versionchanged:: 0.16.0
+
+       ``fit_regularized`` does not penalize the dispersion parameter if
+       ``alpha`` is a scalar, as documented and like the other count models.
+       Pass an array with one weight for each parameter to penalize it.
     """.format(
         params=base._model_params_doc,
         extra_params=_doc_zi_params
@@ -1143,7 +1152,8 @@ class ZeroInflatedNegativeBinomialP(GenericZeroInflated):
     alpha is not positive at its estimate with alpha = 0, ``fit`` returns
     that estimate, with every ``method``, whenever the log-likelihood at the
     estimate of the optimizer is nan or not higher. The covariance of the
-    parameters is then computed from the Hessian at alpha = 0, and
+    parameters is then that of the zero-inflated Poisson model, with alpha
+    fixed at 0 and nan as its standard error, and
     ``mle_retvals`` holds only ``converged``, True, and ``warnflag``, 0.
     With ``maxiter=0`` no optimization runs, and ``fit`` returns the results
     at ``start_params``. At alpha = 0, ``get_distribution`` and
@@ -1157,11 +1167,23 @@ class ZeroInflatedNegativeBinomialP(GenericZeroInflated):
 
     .. versionchanged:: 0.16.0
 
+       At alpha = 0, the default and the robust covariances keep alpha fixed.
+       They counted it as free, and the default covariance was nan if the
+       Hessian was not negative definite, as with underdispersed counts.
+
+    .. versionchanged:: 0.16.0
+
        ``fit`` returns the zero-inflated Poisson estimate with alpha = 0
        when it is the maximum. The fit stopped at a small alpha, below the
        maximum of the log-likelihood, or at a negative alpha with a
        log-likelihood of nan. At alpha = 0, ``get_distribution`` and
        ``predict(which="prob")`` returned nan.
+
+    .. versionchanged:: 0.16.0
+
+       ``fit_regularized`` does not penalize the dispersion parameter if
+       ``alpha`` is a scalar, as documented and like the other count models.
+       Pass an array with one weight for each parameter to penalize it.
     """.format(
         params=base._model_params_doc,
         extra_params=_doc_zi_params
@@ -1561,7 +1583,9 @@ wrap.populate_wrapper(
 )
 
 
-class ZeroInflatedNegativeBinomialResults(ZeroInflatedResults):
+class ZeroInflatedNegativeBinomialResults(
+    _AlphaBoundaryResultsMixin, ZeroInflatedResults
+):
     __doc__ = _discrete_results_docs % {
         "one_line_description": "A results class for Zero-Inflated Generalized Negative Binomial",
         "extra_attr": "",
