@@ -331,15 +331,15 @@ class QuantReg(RegressionModel):
         median absolute residual count as zero: the estimate interpolates as
         many observations as there are parameters, and the sign of their
         residuals is rounding noise. The reference has :math:`1(e_i < 0)`,
-        which differs only for these residuals; counting them as zero follows
-        the Stata command qreg2 of its authors.
+        which differs only for these residuals.
 
         The rule is relative to the residuals, so that the standard errors
         of ``cov_type="cluster"`` follow the units of ``endog`` and of the
-        columns of ``exog`` as those of ``vcov="robust"`` do. If the
-        iterations stop at ``max_iter``, the residuals of the interpolated
-        observations can be larger than the rule allows for, and their scores
-        then have the sign of these residuals.
+        columns of ``exog`` as those of ``vcov="robust"`` do. The residuals
+        of the interpolated observations can be larger than the rule allows
+        for if the iterations stop at ``max_iter``, and in rare cases if they
+        stop at ``p_tol``. Their scores then have the sign of these
+        residuals.
         """
         clustered = isinstance(cov_type, str) and cov_type.lower() == "cluster"
         if not clustered and (cov_type is not None or cov_kwds is not None):
@@ -602,8 +602,9 @@ def _check_function_score(exog, resid, q):
     # their sign is noise. qreg2 of Machado, Parente and Santos Silva sets
     # residuals below 1e-7 times the median absolute residual to zero for a
     # linear programming estimate. The IRLS is less precise: in simulations
-    # it left those of the interpolated observations at up to 2e-5 times the
-    # median, in any units of endog, unless it stopped at max_iter.
+    # it left those of the interpolated observations below 3e-5 times the
+    # median in 99% of the fits that did not stop at max_iter, and above
+    # 1e-4 times the median in 3 of 2335.
     abs_resid = np.abs(resid)
     zero = abs_resid < 1e-4 * np.median(abs_resid)
     psi = q - ((resid <= 0) | zero)
