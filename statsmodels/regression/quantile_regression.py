@@ -23,6 +23,10 @@ import pandas as pd
 from scipy import stats
 from scipy.stats import norm
 
+from statsmodels.base.covtype import (
+    _drop_missing_rows_cov_kwds,
+    _match_cov_kwds_rows,
+)
 from statsmodels.base.model import (
     GenericLikelihoodModel,
     GenericLikelihoodModelResults,
@@ -40,7 +44,14 @@ from statsmodels.tools._decorators import (
     cache_writable,
 )
 from statsmodels.tools._lstsq import ScaledLstsq, column_scaled_rank
-from statsmodels.tools._validation import array_like, float_like, int_like, string_like
+from statsmodels.tools._validation import (
+    array_like,
+    bool_like,
+    dict_like,
+    float_like,
+    int_like,
+    string_like,
+)
 from statsmodels.tools._validation.validation import _to_float
 from statsmodels.tools.sm_exceptions import (
     ConvergenceWarning,
@@ -72,7 +83,10 @@ class QuantReg(RegressionModel):
     the density of the errors (kernel and bandwidth arguments of the fit
     method). The default ``vcov="robust"`` uses the sandwich of Powell (1991)
     and Koenker (2005, Section 3.4), ``vcov="iid"`` assumes that the errors
-    are independent of exog, as in Greene (2008, p.407-408).
+    are independent of exog, as in Greene (2008, p.407-408). Both assume
+    independent observations. ``cov_type="cluster"`` of the fit method allows
+    the errors to be correlated within clusters, as in Parente and Santos
+    Silva (2016).
 
     References
     ----------
@@ -82,6 +96,9 @@ class QuantReg(RegressionModel):
     * Green, W. H. (2008). Econometric Analysis. Sixth Edition. International Student Edition.
     * Koenker, R. (2005). Quantile Regression. New York: Cambridge University Press.
     * LeSage, J. P. (1999). Applied Econometrics Using MATLAB,
+    * Parente, P. M. D. C. and J. M. C. Santos Silva (2016). Quantile
+      regression with clustered data. Journal of Econometric Methods 5(1):
+      1-15.
     * Powell, J. L. (1991). Estimation of monotonic regression models under
       quantile restrictions. In Nonparametric and Semiparametric Methods in
       Econometrics, ed. W. Barnett, J. Powell and G. Tauchen, 357-384.
@@ -131,9 +148,11 @@ class QuantReg(RegressionModel):
         max_iter=1000,
         p_tol=1e-6,
         bandwidth_scale=None,
+        cov_type=None,
+        cov_kwds=None,
         **kwargs,
     ):
-        """
+        r"""
         Solve by Iterative Weighted Least Squares
 
         Parameters
@@ -222,9 +241,43 @@ class QuantReg(RegressionModel):
 
                ``endog`` is deprecated and will be removed in statsmodels
                0.18.0.
+        cov_type : {None, 'cluster'}, optional
+            Covariance of the parameters that replaces the one of `vcov`.
+            The default None uses `vcov`.
+
+            - cluster : robust to correlation of the errors within clusters
+              and to heteroskedasticity, see Notes. The clusters are given
+              in `cov_kwds`. It uses the kernel estimate of the density of
+              the errors at each observation and requires ``vcov="robust"``.
+
+            Any other value is ignored with a FutureWarning, as it was when
+            ``cov_type`` was one of the keyword arguments in ``**kwargs``,
+            and will raise a ValueError after statsmodels 0.18 is released.
+
+            .. versionadded:: 0.16.0
+        cov_kwds : dict, optional
+            Options of ``cov_type="cluster"``, ignored with a FutureWarning
+            without it:
+
+            - groups : array_like, required. Label of the cluster of each
+              observation. If rows with missing values were dropped
+              (``missing="drop"``), it can also have one label for each row
+              before they were dropped.
+            - use_correction : bool, optional. If True (default), the
+              covariance is multiplied by
+              ``G / (G - 1) * (nobs - 1) / (nobs - k_params)``, where ``G``
+              is the number of clusters, as for the other models. If columns
+              of ``exog`` are collinear, ``k_params`` is the rank of
+              ``exog``.
+            - df_correction : bool, optional. If True (default), the p-values
+              and confidence intervals use the t distribution with ``G - 1``
+              degrees of freedom, ``df_resid_inference`` of the results,
+              instead of ``df_resid``.
+
+            .. versionadded:: 0.16.0
         **kwargs
-            Not used. Passing any keyword argument, such as ``use_t`` or
-            ``cov_type``, which are ignored, warns.
+            Not used. Passing any keyword argument, such as ``use_t``, which
+            are ignored, warns.
 
             .. deprecated:: 0.16.0
 
@@ -238,7 +291,8 @@ class QuantReg(RegressionModel):
             Results instance for the fitted quantile regression, with
             additional ``q``, ``iterations``, ``sparsity``, ``bandwidth``,
             and ``history`` attributes. Its ``cov_type`` is the value of
-            `vcov`.
+            `vcov`, or "cluster". With ``cov_type="cluster"``, it also has
+            ``n_groups``, the number of clusters.
 
             .. versionchanged:: 0.16.0
 
@@ -255,7 +309,55 @@ class QuantReg(RegressionModel):
 
                The estimates follow the units of endog. With small values of
                endog, ``params`` could be wrong, without a warning.
+
+        Notes
+        -----
+        With ``cov_type="cluster"``, the covariance of the parameters is the
+        sandwich of Parente and Santos Silva (2016),
+
+        .. math::
+
+           (X' \hat{F} X)^{-1}
+           \Bigl(\sum_g X_g' \psi_g \psi_g' X_g\Bigr)
+           (X' \hat{F} X)^{-1}
+
+        where :math:`\hat{F}` is the diagonal matrix of the kernel estimates
+        of the density of the errors at each observation, as for
+        ``vcov="robust"``, the sum is over the clusters, and :math:`\psi_g`
+        has the elements :math:`q - 1(e_i \le 0)` for the residuals
+        :math:`e_i` of cluster :math:`g`. The reference has no small sample
+        correction, ``use_correction=False``.
+
+        Residuals that are smaller in absolute value than 1e-4 times the
+        median absolute residual count as zero: the estimate interpolates as
+        many observations as there are parameters, and the sign of their
+        residuals is rounding noise. The reference has :math:`1(e_i < 0)`,
+        which differs only for these residuals.
+
+        The rule is relative to the residuals, so that the standard errors
+        of ``cov_type="cluster"`` follow the units of ``endog`` and of the
+        columns of ``exog`` as those of ``vcov="robust"`` do. The residuals
+        of the interpolated observations can be larger than the rule allows
+        for if the iterations stop at ``max_iter``, and in rare cases if they
+        stop at ``p_tol``. Their scores then have the sign of these
+        residuals.
         """
+        clustered = isinstance(cov_type, str) and cov_type.lower() == "cluster"
+        if not clustered and (cov_type is not None or cov_kwds is not None):
+            # Both were ignored with the warning for unknown keyword
+            # arguments below before they were arguments of fit
+            if cov_type is None:
+                ignored = "cov_kwds is only used by cov_type=\"cluster\""
+            else:
+                ignored = f"cov_type={cov_type!r} is not available"
+            warnings.warn(
+                f"{ignored} in QuantReg.fit and is ignored: the covariance "
+                "of the parameters is the one of vcov. The only cov_type is "
+                "\"cluster\". This is deprecated and will raise a ValueError "
+                "after statsmodels 0.18 is released.",
+                FutureWarning,
+                stacklevel=_stacklevel_outside_statsmodels(),
+            )
         if kwargs:
             names = ", ".join(sorted(kwargs))
             warnings.warn(
@@ -297,6 +399,18 @@ class QuantReg(RegressionModel):
             )
 
         vcov, kernel, bandwidth = _check_kernel_cov_options(vcov, kernel, bandwidth)
+        groups = None
+        use_correction = df_correction = True
+        if clustered:
+            if vcov != "robust":
+                raise ValueError(
+                    "cov_type=\"cluster\" uses the kernel estimate of the "
+                    "density of the errors at each observation and requires "
+                    f"vcov=\"robust\", got vcov={vcov!r}"
+                )
+            groups, use_correction, df_correction = _check_cluster_cov_kwds(
+                self, cov_kwds
+            )
 
         endog = self.endog
         exog = self.exog
@@ -385,14 +499,24 @@ class QuantReg(RegressionModel):
 
         e = endog - np.dot(exog, beta)
         cov, sparsity, h = _kernel_cov(
-            exog, endog, e, q, vcov, kernel, bandwidth, bandwidth_scale
+            exog, endog, e, q, vcov, kernel, bandwidth, bandwidth_scale,
+            groups=groups, use_correction=use_correction,
         )
 
         lfit = QuantRegResults(self, beta, normalized_cov_params=cov)
         # The covariance is that of the quantile regression estimator, not
         # the nonrobust OLS one
-        lfit.cov_type = vcov
-        lfit.cov_kwds = {"description": _VCOV_DESCRIPTIONS[vcov]}
+        lfit.cov_type = "cluster" if clustered else vcov
+        lfit.cov_kwds = {"description": _VCOV_DESCRIPTIONS[lfit.cov_type]}
+        if clustered:
+            lfit.cov_kwds.update(
+                groups=groups,
+                use_correction=use_correction,
+                df_correction=df_correction,
+            )
+            lfit.n_groups = len(np.unique(groups))
+            if df_correction:
+                lfit.df_resid_inference = lfit.n_groups - 1
 
         lfit.q = q
         lfit.iterations = n_iter
@@ -412,7 +536,80 @@ _VCOV_DESCRIPTIONS = {
         "Standard errors assume that the errors are independent and "
         "identically distributed."
     ),
+    "cluster": (
+        "Standard errors are robust to correlation of the errors within "
+        "clusters and are based on a kernel estimate of the density of the "
+        "errors at each observation."
+    ),
 }
+
+
+def _check_cluster_cov_kwds(model, cov_kwds):
+    """
+    Validate ``cov_kwds`` of ``cov_type="cluster"`` in QuantReg.fit
+
+    Returns the labels of the clusters as an array with one label for each
+    observation used by `model`, ``use_correction`` and ``df_correction``.
+    """
+    cov_kwds = dict(dict_like(cov_kwds, "cov_kwds", optional=True) or {})
+    unknown = sorted(set(cov_kwds) - {"groups", "use_correction", "df_correction"})
+    if unknown:
+        raise TypeError(
+            "cov_kwds of cov_type=\"cluster\" got the unknown keywords "
+            f"{', '.join(map(repr, unknown))}. The keywords are 'groups', "
+            "'use_correction' and 'df_correction'."
+        )
+    if cov_kwds.get("groups") is None:
+        raise ValueError(
+            "cov_type=\"cluster\" requires the labels of the clusters in "
+            "cov_kwds, e.g. cov_kwds={\"groups\": groups}"
+        )
+    # as for the other models: pandas labels are matched to the rows of the
+    # model, and the rows that the model dropped are dropped from the labels
+    kwds = _match_cov_kwds_rows(model, {"groups": cov_kwds["groups"]})
+    kwds = _drop_missing_rows_cov_kwds(model, kwds)
+    groups = np.asarray(kwds["groups"])
+    if groups.ndim == 2 and groups.shape[1] == 1:
+        groups = groups[:, 0]
+    nobs = model.exog.shape[0]
+    if groups.ndim != 1:
+        raise ValueError(
+            "groups must have one label for each observation, "
+            f"got an array with shape {groups.shape}. Clustering in more "
+            "than one way is not available in QuantReg."
+        )
+    if groups.shape[0] != nobs:
+        raise ValueError(
+            f"groups must have one label for each of the {nobs} observations, "
+            f"got {groups.shape[0]} labels."
+        )
+    # None is the default of both, as a missing keyword
+    use_correction, df_correction = (
+        True if cov_kwds.get(name) is None else bool_like(cov_kwds[name], name)
+        for name in ("use_correction", "df_correction")
+    )
+    return groups, use_correction, df_correction
+
+
+def _check_function_score(exog, resid, q):
+    """
+    Scores of the check function, ``(q - 1(resid <= 0)) * exog``
+
+    Residuals that are smaller in absolute value than 1e-4 times the median
+    absolute residual count as zero.
+    """
+    # The estimate interpolates as many observations as there are parameters.
+    # Their residuals are zero only up to the precision of the estimate, so
+    # their sign is noise. qreg2 of Machado, Parente and Santos Silva sets
+    # residuals below 1e-7 times the median absolute residual to zero for a
+    # linear programming estimate. The IRLS is less precise: in simulations
+    # it left those of the interpolated observations below 3e-5 times the
+    # median in 99% of the fits that did not stop at max_iter, and above
+    # 1e-4 times the median in 3 of 2335.
+    abs_resid = np.abs(resid)
+    zero = abs_resid < 1e-4 * np.median(abs_resid)
+    psi = q - ((resid <= 0) | zero)
+    return exog * psi[:, np.newaxis]
 
 
 def _check_kernel_cov_options(vcov, kernel, bandwidth):
@@ -440,7 +637,16 @@ def _check_kernel_cov_options(vcov, kernel, bandwidth):
 
 
 def _kernel_cov(
-    exog, endog, resid, q, vcov, kernel, bandwidth, bandwidth_scale="resid"
+    exog,
+    endog,
+    resid,
+    q,
+    vcov,
+    kernel,
+    bandwidth,
+    bandwidth_scale="resid",
+    groups=None,
+    use_correction=True,
 ):
     """
     Kernel estimate of the covariance of quantile regression parameters
@@ -466,6 +672,15 @@ def _kernel_cov(
         Standard deviation that, with the interquartile range of the
         residuals, converts the bandwidth to the scale of the residuals.
         ``"endog"`` is the deprecated bandwidth of ``QuantReg`` before 0.16.0.
+    groups : ndarray, optional
+        Label of the cluster of each observation, (nobs,). If it is given,
+        the meat of the "robust" sandwich is the sum over the clusters of
+        the outer products of the summed scores, Parente and Santos Silva
+        (2016), which allows the errors to be correlated within clusters.
+    use_correction : bool, optional
+        Small sample correction of the clustered covariance,
+        ``G / (G - 1) * (nobs - 1) / (nobs - k_params)`` with ``G`` clusters
+        and ``k_params`` the rank of `exog`.
 
     Returns
     -------
@@ -502,7 +717,17 @@ def _kernel_cov(
         xfx = np.dot(basis.T * fhat[np.newaxis, :], basis)
         if np.all(np.isfinite(xfx)):
             xfxi = pinv(xfx)
-            cov = q * (1 - q) * xfxi @ np.dot(basis.T, basis) @ xfxi
+            if groups is None:
+                cov = q * (1 - q) * xfxi @ np.dot(basis.T, basis) @ xfxi
+            else:
+                # the meat sums the scores within each cluster. They are
+                # the scores of the basis, as the bread is
+                from statsmodels.stats.sandwich_covariance import cov_cluster
+
+                score = _check_function_score(basis, resid, q)
+                cov = cov_cluster(
+                    (score, xfxi), groups, use_correction=use_correction
+                )
         else:
             # bandwidth is not defined, e.g. in very small samples
             cov = np.full(xfx.shape, np.nan)

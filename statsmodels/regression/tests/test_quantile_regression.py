@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 import scipy.stats
 
+from statsmodels import option_context
 import statsmodels.api as sm
 from statsmodels.base.model import GenericLikelihoodModel
 from statsmodels.formula._manager import FormulaManager
@@ -21,7 +22,11 @@ from statsmodels.regression.quantile_regression import (
     hall_sheather,
 )
 from statsmodels.tools.numdiff import approx_fprime
-from statsmodels.tools.sm_exceptions import ConvergenceWarning, IterationLimitWarning
+from statsmodels.tools.sm_exceptions import (
+    ConvergenceWarning,
+    IterationLimitWarning,
+    LabelMatchingWarning,
+)
 
 from .results.results_quantile_regression import (
     Rquantreg,
@@ -224,6 +229,294 @@ def test_robust_vcov_heteroskedastic():
     res_robust = QuantReg(endog, exog).fit(q=0.5)
     res_iid = QuantReg(endog, exog).fit(q=0.5, vcov="iid")
     assert res_robust.bse[1] > 1.2 * res_iid.bse[1]
+
+
+# R 4.3.3, quantreg 5.97, sandwich 3.1-0, with d the grunfeld data of
+# statsmodels (datasets/grunfeld/grunfeld.csv). quantreg has no analytic
+# clustered covariance for rq, only a bootstrap. sandwich::vcovCL sums the
+# scores within the clusters; it gets the scores of Parente and Santos Silva
+# (2016) and the bread of summary.rq(se = "ker"), which uses the Gaussian
+# kernel:
+# x <- model.matrix(invest ~ value + capital, d)
+# estfun.rq <- function(obj, ...) {
+#   u <- resid(obj)
+#   u[abs(u) < 1e-4 * median(abs(u))] <- 0
+#   x * (obj$tau - (u <= 0))
+# }
+# bread.rq <- function(obj, ...) {
+#   nrow(x) * summary(obj, se = "ker", covariance = TRUE)$Hinv
+# }
+# f <- rq(invest ~ value + capital, tau = q, data = d)
+# se1 <- sqrt(diag(vcovCL(f, cluster = d$firm, type = "HC1", cadjust = TRUE)))
+# se0 <- sqrt(diag(vcovCL(f, cluster = d$firm, type = "HC0", cadjust = FALSE)))
+# 2 * pt(-abs(coef(f) / se1), 10)
+R_GRUNFELD_CLUSTER = {
+    0.25: (
+        [10.6013610143047, 0.0222755546551, 0.0357981177456],
+        [10.0617400047239, 0.0211417042678, 0.0339759539297],
+        [0.65474108012455, 0.00753550129449, 0.06451532470927],
+    ),
+    0.5: (
+        [17.6505002555616, 0.0198953294279, 0.0940298171629],
+        [16.7520702563701, 0.0188826351392, 0.0892435953938],
+        [0.648127564411938, 0.000226783586345, 0.258054956284925],
+    ),
+}
+
+
+@pytest.mark.parametrize("q", [0.25, 0.5])
+def test_cluster_cov_rquantreg(q):
+    bse1, bse0, pvalues = R_GRUNFELD_CLUSTER[q]
+    data = sm.datasets.grunfeld.load_pandas().data
+    mod = QuantReg.from_formula("invest ~ value + capital", data)
+    cov_kwds = {"groups": data["firm"]}
+    res = mod.fit(q=q, kernel="gau", cov_type="cluster", cov_kwds=cov_kwds)
+    assert_allclose(res.bse.values, bse1, rtol=1e-5)
+    # t distribution with n_groups - 1 degrees of freedom
+    assert_allclose(res.pvalues.values, pvalues, rtol=1e-4)
+    assert res.cov_type == "cluster"
+    assert res.n_groups == 11
+    assert res.df_resid_inference == 10
+    assert res.df_resid == 217
+    assert res.cov_kwds["use_correction"] is True
+    assert "within clusters" in res.cov_kwds["description"]
+
+    # without the small sample correction, as in the reference
+    cov_kwds = {"groups": data["firm"], "use_correction": False}
+    res0 = mod.fit(q=q, kernel="gau", cov_type="Cluster", cov_kwds=cov_kwds)
+    assert_allclose(res0.bse.values, bse0, rtol=1e-5)
+    assert res0.cov_type == "cluster"
+
+    # the standard errors of independent observations are much smaller
+    res_robust = mod.fit(q=q, kernel="gau")
+    assert np.all(res.bse > 1.9 * res_robust.bse)
+    assert_allclose(res.params, res_robust.params, rtol=1e-12)
+
+
+def _cluster_data(seed=3338):
+    # 30 clusters of 10 observations; the errors and the regressor have a
+    # common component within clusters
+    rng = np.random.default_rng(seed)
+    groups = np.repeat(np.arange(30), 10)
+    x = rng.standard_normal(30)[groups] + 0.5 * rng.standard_normal(300)
+    err = rng.standard_normal(30)[groups] + rng.standard_normal(300)
+    endog = 1 + x + err
+    return endog, sm.add_constant(x), groups
+
+
+@pytest.mark.parametrize("q", [0.3, 0.5])
+@pytest.mark.parametrize("use_correction", [True, False])
+def test_cluster_cov_sandwich(q, use_correction):
+    # the sandwich from its definition, with the residuals of the fit
+    endog, exog, groups = _cluster_data()
+    # clusters of different sizes
+    groups = np.where(groups < 5, 0, groups)
+    cov_kwds = {"groups": groups, "use_correction": use_correction}
+    res = QuantReg(endog, exog).fit(q, cov_type="cluster", cov_kwds=cov_kwds)
+
+    resid = endog - exog @ res.params
+    psi = q - (resid < 0)
+    # the fit interpolates two observations, their residuals count as zero
+    interpolated = np.argsort(np.abs(resid))[:2]
+    assert np.all(np.abs(resid[interpolated]) < 1e-4 * np.median(np.abs(resid)))
+    psi[interpolated] = q - 1
+    meat = np.zeros((2, 2))
+    for g in np.unique(groups):
+        score_g = (exog[groups == g] * psi[groups == g, None]).sum(0)
+        meat += np.outer(score_g, score_g)
+    # Epanechnikov kernel
+    u = resid / res.bandwidth
+    fhat = 0.75 * (1 - u**2) * (np.abs(u) <= 1) / res.bandwidth
+    bread = np.linalg.inv((exog.T * fhat) @ exog)
+    expected = bread @ meat @ bread
+    nobs, n_groups = 300, 26
+    if use_correction:
+        expected *= n_groups / (n_groups - 1) * (nobs - 1) / (nobs - 2)
+    assert_allclose(res.cov_params(), expected, rtol=1e-10)
+    assert res.n_groups == n_groups
+
+
+def test_cluster_cov_singletons():
+    # psi**2 is q * (1 - q) for all observations at the median, so clusters
+    # of one observation give the covariance of independent observations
+    endog, exog, groups = _cluster_data()
+    nobs = endog.shape[0]
+    mod = QuantReg(endog, exog)
+    res_robust = mod.fit(0.5)
+    cov_kwds = {"groups": np.arange(nobs), "use_correction": False}
+    res = mod.fit(0.5, cov_type="cluster", cov_kwds=cov_kwds)
+    assert_allclose(res.cov_params(), res_robust.cov_params(), rtol=1e-10)
+
+    res = mod.fit(0.5, cov_type="cluster", cov_kwds={"groups": np.arange(nobs)})
+    expected = res_robust.cov_params() * nobs / (nobs - 2)
+    assert_allclose(res.cov_params(), expected, rtol=1e-10)
+    assert res.df_resid_inference == nobs - 1
+
+
+def test_cluster_cov_groups_labels():
+    # the labels can be strings, a column, a list or a Series
+    endog, exog, groups = _cluster_data(seed=5)
+    index = pd.RangeIndex(100, 100 + endog.shape[0])
+    mod = QuantReg(pd.Series(endog, index=index), pd.DataFrame(exog, index=index))
+    res = mod.fit(0.25, cov_type="cluster", cov_kwds={"groups": groups})
+    labels = np.array([f"g{g % 7}-{g}" for g in groups])
+    series = pd.Series(labels, index=index)
+    for other in (labels, groups[:, None], groups.tolist(), series):
+        res2 = mod.fit(0.25, cov_type="cluster", cov_kwds={"groups": other})
+        assert_allclose(res2.cov_params(), res.cov_params(), rtol=1e-12)
+        assert res2.n_groups == 30
+    assert_equal(res.cov_kwds["groups"], groups)
+
+
+def test_cluster_cov_missing_drop():
+    # groups can have a label for each row before rows with nan are dropped
+    endog, exog, groups = _cluster_data(seed=7)
+    endog_nan = endog.copy()
+    endog_nan[[3, 150]] = np.nan
+    keep = ~np.isnan(endog_nan)
+    expected = QuantReg(endog[keep], exog[keep]).fit(
+        0.5, cov_type="cluster", cov_kwds={"groups": groups[keep]}
+    )
+    mod = QuantReg(endog_nan, exog, missing="drop")
+    for labels in (groups, groups[keep]):
+        res = mod.fit(0.5, cov_type="cluster", cov_kwds={"groups": labels})
+        assert_allclose(res.params, expected.params, rtol=1e-12)
+        assert_allclose(res.bse, expected.bse, rtol=1e-12)
+        assert_equal(res.cov_kwds["groups"], groups[keep])
+
+
+def test_cluster_cov_df_correction():
+    endog, exog, groups = _cluster_data()
+    mod = QuantReg(endog, exog)
+    res = mod.fit(0.5, cov_type="cluster", cov_kwds={"groups": groups})
+    pvalues = 2 * scipy.stats.t.sf(np.abs(res.tvalues), 29)
+    assert_allclose(res.pvalues, pvalues, rtol=1e-12)
+    low, upp = res.conf_int().T
+    half = scipy.stats.t.ppf(0.975, 29) * res.bse
+    assert_allclose(upp - low, 2 * half, rtol=1e-12)
+
+    cov_kwds = {"groups": groups, "df_correction": False}
+    res2 = mod.fit(0.5, cov_type="cluster", cov_kwds=cov_kwds)
+    assert not hasattr(res2, "df_resid_inference")
+    assert res2.n_groups == 30
+    assert_allclose(res2.bse, res.bse, rtol=1e-12)
+    pvalues = 2 * scipy.stats.t.sf(np.abs(res.tvalues), 298)
+    assert_allclose(res2.pvalues, pvalues, rtol=1e-12)
+
+    # None is the default of both options
+    cov_kwds = {"groups": groups, "use_correction": None, "df_correction": None}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        res3 = mod.fit(
+            0.5, bandwidth_scale="resid", cov_type="cluster", cov_kwds=cov_kwds
+        )
+    assert_allclose(res3.bse, res.bse, rtol=1e-12)
+    assert res3.df_resid_inference == 29
+    assert res3.cov_kwds["use_correction"] is True
+    assert res3.cov_kwds["df_correction"] is True
+
+
+def test_cluster_cov_row_order():
+    # the observations of a cluster do not have to be in adjacent rows
+    endog, exog, groups = _cluster_data()
+    cov_kwds = {"groups": groups}
+    res = QuantReg(endog, exog).fit(0.5, cov_type="cluster", cov_kwds=cov_kwds)
+    order = np.random.default_rng(0).permutation(endog.shape[0])
+    cov_kwds = {"groups": groups[order]}
+    res2 = QuantReg(endog[order], exog[order]).fit(
+        0.5, cov_type="cluster", cov_kwds=cov_kwds
+    )
+    assert_allclose(res2.params, res.params, rtol=1e-10)
+    assert_allclose(res2.cov_params(), res.cov_params(), rtol=1e-8)
+    assert res.cov_type == res2.cov_type == "cluster"
+
+
+@pytest.mark.parametrize("option", [False, True])
+def test_cluster_cov_groups_match_labels(option):
+    # A Series of labels is paired with the rows of the model as in the other
+    # models: by label with future.match_labels, and until that is the
+    # default by position, with a warning where the two differ
+    endog, exog, groups = _cluster_data()
+    index = pd.Index([f"r{i}" for i in range(endog.shape[0])])
+    mod = QuantReg(pd.Series(endog, index=index), pd.DataFrame(exog, index=index))
+    order = np.random.default_rng(0).permutation(endog.shape[0])
+
+    def bse(labels):
+        cov_kwds = {"groups": labels}
+        res = mod.fit(
+            0.5, bandwidth_scale="resid", cov_type="cluster", cov_kwds=cov_kwds
+        )
+        return res.bse
+
+    matched = bse(groups)
+    by_position = bse(groups[order])
+    assert np.all(by_position < 0.7 * matched)
+    series = pd.Series(groups, index=index)
+    reordered = series.iloc[order]
+    other = pd.Series(groups, index="z" + index)
+    with option_context("future.match_labels", option):
+        assert_allclose(bse(series), matched, rtol=1e-12)
+        # a default index is paired by position
+        assert_allclose(bse(pd.Series(groups[order])), by_position, rtol=1e-12)
+        if option:
+            assert_allclose(bse(reordered), matched, rtol=1e-12)
+            with pytest.raises(ValueError, match="different labels"):
+                bse(other)
+        else:
+            with pytest.warns(LabelMatchingWarning, match="another order") as rec:
+                assert_allclose(bse(reordered), by_position, rtol=1e-12)
+            assert len(rec) == 1
+            assert rec[0].filename == __file__
+            with pytest.warns(LabelMatchingWarning, match="different labels"):
+                assert_allclose(bse(other), matched, rtol=1e-12)
+
+
+def test_cluster_cov_simulation():
+    # The clustered standard error is close to the standard deviation of the
+    # estimate. The one for independent observations is much smaller.
+    n_rep = 60
+    slope, bse, bse_robust = np.empty((3, n_rep))
+    for i in range(n_rep):
+        endog, exog, groups = _cluster_data(seed=i)
+        mod = QuantReg(endog, exog)
+        res = mod.fit(0.25, cov_type="cluster", cov_kwds={"groups": groups})
+        slope[i] = res.params[1]
+        bse[i] = res.bse[1]
+        bse_robust[i] = mod.fit(0.25).bse[1]
+    std = slope.std(ddof=1)
+    assert 0.8 < bse.mean() / std < 1.25
+    assert bse_robust.mean() / std < 0.7
+
+
+@pytest.mark.parametrize(
+    "kwargs, error, message",
+    [
+        ({}, ValueError, "requires the labels of the clusters"),
+        ({"cov_kwds": {"use_correction": False}}, ValueError, "requires the labels"),
+        ({"cov_kwds": {"group": np.arange(300) // 10}}, TypeError, "keywords 'group'"),
+        (
+            {"cov_kwds": {"groups": np.arange(300) // 10}, "vcov": "iid"},
+            ValueError,
+            'requires vcov="robust"',
+        ),
+        ({"cov_kwds": {"groups": np.arange(299)}}, ValueError, "300 observations"),
+        (
+            {"cov_kwds": {"groups": np.ones((300, 2))}},
+            ValueError,
+            "more than one way",
+        ),
+        ({"cov_kwds": {"groups": np.zeros(300)}}, ValueError, "at least 2 clusters"),
+        (
+            {"cov_kwds": [("groups", np.arange(300) // 10)]},
+            TypeError,
+            "cov_kwds must be a dict",
+        ),
+    ],
+)
+def test_cluster_cov_invalid_options(kwargs, error, message):
+    endog, exog, _ = _cluster_data()
+    with pytest.raises(error, match=message):
+        QuantReg(endog, exog).fit(0.5, cov_type="cluster", **kwargs)
 
 
 # R 4.6.2, quantreg 6.1:
@@ -783,7 +1076,6 @@ def test_fit_invalid_options_raise():
     "kwargs, names",
     [
         ({"use_t": False}, "use_t"),
-        ({"cov_type": "HC0"}, "cov_type"),
         ({"start_params": [0.0, 1.0], "maxiter": 5}, "maxiter, start_params"),
     ],
 )
@@ -803,6 +1095,41 @@ def test_fit_unknown_kwargs_warn(kwargs, names):
     assert_allclose(res.bse, expected.bse, rtol=1e-12)
     assert res.use_t
     assert res.cov_type == "robust"
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"cov_type": "HC0"}, "cov_type='HC0' is not available"),
+        ({"cov_type": "HC0", "cov_kwds": {}}, "cov_type='HC0' is not available"),
+        # a misspelt "cluster" does not give the clustered covariance
+        (
+            {"cov_type": "clustered", "cov_kwds": {"groups": np.arange(50) // 5}},
+            "cov_type='clustered' is not available",
+        ),
+        (
+            {"cov_kwds": {"groups": np.arange(50) // 5}},
+            'cov_kwds is only used by cov_type="cluster"',
+        ),
+    ],
+)
+def test_fit_cov_type_not_available_warns(kwargs, message):
+    # cov_type and cov_kwds were ignored as unknown keyword arguments. Without
+    # cov_type="cluster" they still are; they will raise after 0.18
+    rs = np.random.default_rng(30)
+    X = sm.add_constant(rs.standard_normal(50))
+    y = X @ np.array([1.0, 2.0]) + rs.standard_normal(50)
+    expected = QuantReg(y, X).fit(0.25, bandwidth_scale="resid")
+    with pytest.warns(FutureWarning, match=message) as rec:
+        res = QuantReg(y, X).fit(0.25, bandwidth_scale="resid", **kwargs)
+    assert len(rec) == 1
+    assert rec[0].filename == __file__
+    assert "The only cov_type is \"cluster\"" in str(rec[0].message)
+    assert "ValueError after statsmodels 0.18 is released" in str(rec[0].message)
+    assert_allclose(res.params, expected.params, rtol=1e-12)
+    assert_allclose(res.bse, expected.bse, rtol=1e-12)
+    assert res.cov_type == "robust"
+    assert not hasattr(res, "n_groups")
 
 
 @pytest.mark.parametrize("vcov", ["robust", "iid"])
@@ -1454,6 +1781,48 @@ def test_units_of_exog(model, vcov, factor):
         assert_allclose(res_units.prsquared, res.prsquared, rtol=1e-7)
 
 
+@pytest.mark.parametrize("factor", [1e-6, 1e6, 1e9])
+def test_cluster_cov_units_of_exog(factor):
+    # The scores are those of the orthonormal basis of the fit, as the bread
+    endog, exog = _income_data()
+    units = np.array([1, 1, factor])
+    cov_kwds = {"groups": np.arange(endog.shape[0]) // 10}
+
+    def fit(x):
+        return QuantReg(endog, x).fit(
+            0.25, bandwidth_scale="resid", cov_type="cluster", cov_kwds=cov_kwds
+        )
+
+    res = fit(exog)
+    res_units = fit(exog * units)
+    assert_allclose(res_units.params * units, res.params, rtol=1e-7)
+    assert_allclose(res_units.bse * units, res.bse, rtol=1e-7)
+    cov_units = res_units.cov_params() * np.outer(units, units)
+    assert_allclose(cov_units, res.cov_params(), rtol=1e-7)
+    # the clusters are used
+    assert np.all(res.bse < 0.99 * QuantReg(endog, exog).fit(0.25).bse)
+
+
+@pytest.mark.parametrize("base, factor", [(1, 1e-6), (1e4, 1e6)])
+def test_cluster_cov_units_of_endog(base, factor):
+    # The residuals that count as zero are relative to the median absolute
+    # residual. The units are below and above the scales where the tolerance
+    # of the iterations is p_tol, as in test_p_tol_units_of_endog
+    endog, exog, groups = _cluster_data()
+    cov_kwds = {"groups": groups}
+
+    def fit(units):
+        return QuantReg(units * endog, exog).fit(
+            0.5, bandwidth_scale="resid", cov_type="cluster", cov_kwds=cov_kwds
+        )
+
+    res = fit(base)
+    res_units = fit(factor)
+    assert_allclose(res_units.params / factor, res.params / base, rtol=1e-7)
+    assert_allclose(res_units.bse / factor, res.bse / base, rtol=1e-7)
+    assert res.cov_type == res_units.cov_type == "cluster"
+
+
 # R 4.6.2, quantreg 6.1, rq and summary(se="ker"). engel is foodexp on income,
 # longley is TOTEMP on all of the other variables
 R_ENDOG_UNITS = {
@@ -1667,3 +2036,27 @@ def test_collinear_large_units(model, factor):
     # atol, the component in the null space is zero up to rounding
     atol = 1e-10 * np.linalg.norm(res.params)
     assert_allclose(null @ res.params, 0, atol=atol)
+
+
+@pytest.mark.parametrize("use_correction", [True, False])
+def test_cluster_cov_collinear(use_correction):
+    # The covariance is the one of the column space of exog, also in the
+    # small sample correction, which uses the rank of exog
+    endog, exog = _income_data()
+    dummy = np.arange(exog.shape[0]) % 2
+    exog = np.column_stack([exog, dummy])
+    collinear = np.column_stack([exog, 1 - dummy])
+    groups = np.arange(exog.shape[0]) // 10
+    kwargs = {
+        "bandwidth_scale": "resid",
+        "cov_type": "cluster",
+        "cov_kwds": {"groups": groups, "use_correction": use_correction},
+    }
+    res_full = QuantReg(endog, exog).fit(**kwargs)
+    res = QuantReg(endog, collinear).fit(**kwargs)
+
+    # variance of the fitted values
+    var_full = np.sum(exog @ res_full.cov_params() * exog, axis=1)
+    var = np.sum(collinear @ res.cov_params() * collinear, axis=1)
+    assert_allclose(var, var_full, rtol=1e-6)
+    assert res.cov_type == res_full.cov_type == "cluster"
