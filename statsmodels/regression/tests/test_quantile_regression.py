@@ -1730,6 +1730,47 @@ def test_units_of_exog(model, vcov, factor):
         assert_allclose(res_units.prsquared, res.prsquared, rtol=1e-7)
 
 
+@pytest.mark.parametrize("factor", [1e-6, 1e6, 1e9])
+def test_cluster_cov_units_of_exog(factor):
+    # The scores are those of the orthonormal basis of the fit, as the bread
+    endog, exog = _income_data()
+    units = np.array([1, 1, factor])
+    cov_kwds = {"groups": np.arange(endog.shape[0]) // 10}
+
+    def fit(x):
+        return QuantReg(endog, x).fit(
+            0.25, bandwidth_scale="resid", cov_type="cluster", cov_kwds=cov_kwds
+        )
+
+    res = fit(exog)
+    res_units = fit(exog * units)
+    assert_allclose(res_units.params * units, res.params, rtol=1e-7)
+    assert_allclose(res_units.bse * units, res.bse, rtol=1e-7)
+    cov_units = res_units.cov_params() * np.outer(units, units)
+    assert_allclose(cov_units, res.cov_params(), rtol=1e-7)
+    # the clusters are used
+    assert np.all(res.bse < 0.99 * QuantReg(endog, exog).fit(0.25).bse)
+
+
+@pytest.mark.parametrize("base, factor", [(1, 1e-6), (1e4, 1e6)])
+def test_cluster_cov_units_of_endog(base, factor):
+    # The residuals that count as zero are relative to the median absolute
+    # residual. The units are below and above the scales where the tolerance
+    # of the iterations is p_tol, as in test_p_tol_units_of_endog
+    endog, exog, groups = _cluster_data()
+    cov_kwds = {"groups": groups}
+
+    def fit(units):
+        return QuantReg(units * endog, exog).fit(
+            0.5, bandwidth_scale="resid", cov_type="cluster", cov_kwds=cov_kwds
+        )
+
+    res = fit(base)
+    res_units = fit(factor)
+    assert_allclose(res_units.params / factor, res.params / base, rtol=1e-7)
+    assert_allclose(res_units.bse / factor, res.bse / base, rtol=1e-7)
+
+
 # R 4.6.2, quantreg 6.1, rq and summary(se="ker"). engel is foodexp on income,
 # longley is TOTEMP on all of the other variables
 R_ENDOG_UNITS = {
@@ -1943,3 +1984,26 @@ def test_collinear_large_units(model, factor):
     # atol, the component in the null space is zero up to rounding
     atol = 1e-10 * np.linalg.norm(res.params)
     assert_allclose(null @ res.params, 0, atol=atol)
+
+
+@pytest.mark.parametrize("use_correction", [True, False])
+def test_cluster_cov_collinear(use_correction):
+    # The covariance is the one of the column space of exog, also in the
+    # small sample correction, which uses the rank of exog
+    endog, exog = _income_data()
+    dummy = np.arange(exog.shape[0]) % 2
+    exog = np.column_stack([exog, dummy])
+    collinear = np.column_stack([exog, 1 - dummy])
+    groups = np.arange(exog.shape[0]) // 10
+    kwargs = {
+        "bandwidth_scale": "resid",
+        "cov_type": "cluster",
+        "cov_kwds": {"groups": groups, "use_correction": use_correction},
+    }
+    res_full = QuantReg(endog, exog).fit(**kwargs)
+    res = QuantReg(endog, collinear).fit(**kwargs)
+
+    # variance of the fitted values
+    var_full = np.sum(exog @ res_full.cov_params() * exog, axis=1)
+    var = np.sum(collinear @ res.cov_params() * collinear, axis=1)
+    assert_allclose(var, var_full, rtol=1e-6)
